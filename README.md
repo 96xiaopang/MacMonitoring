@@ -232,6 +232,9 @@ MACMON_PROC_TEST=1 cargo run       # 两次采样(间隔 2 秒)打印 CPU 最高
 - **Bartender 等图标管理器**会把新状态项收进隐藏区;从 Bartender 里拖出常驻后,
   面板会精确锚定在图标下方(应用每 2s 刷新一次图标位置)。菜单栏放不下时
   macOS 会隐藏部分图标,同样可在 Bartender 中管理。
+  注意 Bartender 按「应用身份」记住每个图标的显示规则:直接运行裸二进制时记为 `MacMonitoring`,
+  装成 .app 后变成 `com.macmonitoring.app`,对它来说是一套全新图标,会重新收进隐藏区,
+  需要在 Bartender 里再拖出一次(之后它会记住)。
 - 温度/功率键名因芯片而异,分类规则在 `src/sensors/mod.rs` 的 `classify`,
   可按机型扩展;未知 T 键归入 OTHER 组照常显示。
 - 面板中的小图为应用运行期间的实时数据(约 8 分钟窗口),更久的历史看悬停弹出的大图窗口。
