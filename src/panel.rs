@@ -16,7 +16,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::history::{History, MetricRow, Series, TimeRange};
+use crate::history::{History, Series, TimeRange};
 use crate::sensors::{Sample, SensorGroup, SensorReading};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -578,7 +578,6 @@ fn chart(
 
     // Hovering a chart opens the big history window (iStat style); the
     // in-panel chart itself stays a fixed-size live sparkline.
-    let max_len = traces.iter().map(|t| t.series.len()).max().unwrap_or(0);
     let disp_h = height;
 
     // Readout data, read before `traces` moves into the canvas closure.
@@ -730,7 +729,7 @@ fn chart(
 
     // Readout markup, from the pre-move snapshot above.
     let (hover_x, flip) = readout.as_ref().map(|(_, _, x, flip)| (*x, *flip)).unwrap_or((0.0, false));
-    let tip = readout.map(|(age, rows, _, flip)| {
+    let tip = readout.map(|(age, rows, _, _)| {
         let mut tip = div()
             .absolute()
             .top(px(6.0))
@@ -748,7 +747,6 @@ fn chart(
         } else {
             tip.left(px(hover_x) + px(10.0))
         };
-        let _ = flip;
         tip = tip
             .child(
                 div()
@@ -989,7 +987,12 @@ pub struct HistoryWindow {
     history: Arc<Mutex<History>>,
     range: TimeRange,
     hover: HoverCell,
+    /// Window-local y where the plot area starts (padding + header + gap).
+    pub plot_top: f32,
 }
+
+/// Fixed chrome above the plot in the history window (must match `render`).
+pub const HISTORY_PLOT_TOP: f32 = 10.0 + 22.0 + 6.0;
 
 impl HistoryWindow {
     pub fn new(kind: ChartKind, history: Arc<Mutex<History>>) -> Self {
@@ -998,6 +1001,7 @@ impl HistoryWindow {
             history,
             range: TimeRange::H1,
             hover: Rc::new(std::cell::RefCell::new(ChartHover { key: "big".into(), ..Default::default() })),
+            plot_top: HISTORY_PLOT_TOP,
         }
     }
 }
@@ -1129,13 +1133,20 @@ impl Panel {
     /// The chart the pointer has dwelt on long enough to open its history
     /// window, if any. `mark_opened` stops it from re-opening until the
     /// pointer leaves and re-enters.
-    pub fn dwelling_chart(&self) -> Option<ChartKind> {
+    /// The chart the pointer has dwelt on, with the small chart's window-
+    /// local top y and height — the history window aligns its plot to it.
+    pub fn dwelling_chart(&self) -> Option<(ChartKind, f32, f32)> {
         let st = self.hover.borrow();
         if !st.inside {
             return None;
         }
         let long = st.entered.is_some_and(|t| t.elapsed() > Duration::from_millis(600));
-        long.then(|| ChartKind::from_key(&st.key)).flatten()
+        if !long {
+            return None;
+        }
+        let kind = ChartKind::from_key(&st.key)?;
+        let b = st.bounds.get(&st.key)?;
+        Some((kind, f32::from(b.origin.y), f32::from(b.size.height)))
     }
 
     pub fn mark_opened(&self) {

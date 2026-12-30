@@ -211,23 +211,29 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
         let Some(open) = open else { return };
         open
     };
-    let kind = view.read(cx).dwelling_chart();
-    let Some(kind) = kind else { return };
+    let dwelling = view.read(cx).dwelling_chart();
+    let Some((kind, small_y, _small_h)) = dwelling else { return };
     view.update(cx, |p, _| p.mark_opened());
     if state.history_win.borrow().is_some() {
         return;
     }
-    let Some(anchor) = panel_anchor_for(state, panel_kind) else { return };
+    let Some((panel_x, panel_y, panel_w, display_id, screen_h)) = panel_anchor_for(state, panel_kind)
+    else {
+        return;
+    };
     // iStat's big graph is about this size — compact, beside the panel.
     let (hw, hh) = (560.0f64, 330.0f64);
-    let x = if anchor.0 >= hw + 24.0 { anchor.0 - hw - 8.0 } else { anchor.0 + anchor.2 + 8.0 };
-    let y = anchor.1;
+    let x = if panel_x >= hw + 24.0 { panel_x - hw - 8.0 } else { panel_x + panel_w + 8.0 };
+    // Align the big plot's top with the small chart's top, keeping the whole
+    // window on screen.
+    let want_y = panel_y + f64::from(small_y) - f64::from(panel::HISTORY_PLOT_TOP);
+    let y = want_y.clamp(6.0, (screen_h - hh - 6.0).max(6.0));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(x as f32), px(y as f32)),
             size: size(px(hw as f32), px(hh as f32)),
         })),
-        display_id: Some(DisplayId::new(anchor.3)),
+        display_id: Some(DisplayId::new(display_id)),
         titlebar: None,
         focus: false,
         show: true,
@@ -251,7 +257,8 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
 }
 
 /// Panel's (gpui-local x, y, width, display_id) relative to its display.
-fn panel_anchor_for(state: &Rc<AppState>, kind: PanelKind) -> Option<(f64, f64, f64, u64)> {
+/// Panel's (gpui x, y, width, display_id, screen_h) on its display.
+fn panel_anchor_for(state: &Rc<AppState>, kind: PanelKind) -> Option<(f64, f64, f64, u64, f64)> {
     // Reuse the status-item anchor: the panel was placed under it.
     let item_kind = match kind {
         PanelKind::Network => ItemKind::Net,
@@ -265,7 +272,8 @@ fn panel_anchor_for(state: &Rc<AppState>, kind: PanelKind) -> Option<(f64, f64, 
     let anchor = borrow.as_mut().and_then(|items| items.panel_anchor(item_kind))?;
     let panel_w = PANEL_W.min(anchor.screen_w - 16.0);
     let gx = (anchor.local_x - panel_w / 2.0).clamp(8.0, (anchor.screen_w - panel_w - 8.0).max(8.0));
-    Some((gx, 8.0, panel_w, anchor.display_id))
+    let gy = (anchor.local_y + 6.0).clamp(8.0, (anchor.screen_h - PANEL_H - 8.0).max(8.0));
+    Some((gx, gy, panel_w, anchor.display_id, anchor.screen_h))
 }
 
 /// Watch mouse-downs system-wide; if one lands outside the open panel, close it.
