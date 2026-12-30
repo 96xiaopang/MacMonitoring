@@ -12,6 +12,7 @@ for a in "$@"; do
 	if [[ "$a" == "--install" ]]; then INSTALL=1; else CARGO_ARGS+=("$a"); fi
 done
 cargo build --release ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"}
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 APP="target/MacMonitoring.app"
 BIN_DIR="$APP/Contents/MacOS"
 RES_DIR="$APP/Contents/Resources"
@@ -33,14 +34,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<key>CFBundleName</key><string>MacMonitoring</string>
 	<key>CFBundleDisplayName</key><string>MacMonitoring</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.1.0</string>
-	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleShortVersionString</key><string>__VERSION__</string>
+	<key>CFBundleVersion</key><string>__VERSION__</string>
 	<key>LSMinimumSystemVersion</key><string>13.0</string>
 	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 PLIST
+sed -i '' "s/__VERSION__/$VERSION/g" "$APP/Contents/Info.plist"
 # Ad-hoc signature: SMAppService refuses unsigned bundles.
 codesign --force --sign - "$APP" 2>/dev/null
 echo "built $APP"

@@ -15,6 +15,13 @@ iStat Menus 风格的 macOS 菜单栏系统监控,Rust + [gpui-kit](https://gith
 
 ## 运行
 
+已编译版本见 [Releases](https://github.com/96xiaopang/MacMonitoring/releases):下载
+`MacMonitoring-<版本>-macos-arm64.zip`,解压后把 `MacMonitoring.app` 拖进「应用程序」。应用是 ad-hoc 签名
+(没有 Apple 开发者证书),从网上下载后首次打开 macOS 会拦一次:在「系统设置 → 隐私与安全性」里点「仍要打开」,
+或执行 `xattr -dr com.apple.quarantine /Applications/MacMonitoring.app`。
+
+从源码:
+
 ```bash
 cargo run --release                 # 直接跑裸二进制(调试用;系统对它只显示通用图标)
 scripts/build_app.sh                # 打包成 target/MacMonitoring.app(ad-hoc 签名,LSUIElement,带图标)
@@ -40,6 +47,18 @@ scripts/build_app.sh --install      # …并复制到 /Applications
 swift scripts/icon/mask.swift /tmp/mask.png 4      # 连续圆角蒙版(SwiftUI .continuous)
 python3 scripts/icon/compose.py 主图.png /tmp/mask.png assets/AppIcon.png /tmp   # 合成母版,预览图落在 /tmp
 ```
+
+## 发布
+
+全部在本机完成,不走 GitHub Actions(不占 Actions 分钟数和存储;Release 附件也不算 Actions 存储):
+
+```bash
+scripts/release.sh                     # 构建 .app → target/MacMonitoring-<版本>-macos-<arch>.zip + .sha256
+scripts/release.sh --upload 说明.md    # 打 tag v<版本> 并创建 GitHub Release,上传 zip 与校验值
+```
+
+版本号取自 `Cargo.toml`(`build_app.sh` 会把它写进 `Info.plist`)。`--upload` 要求 HEAD 已经推送;
+`说明.md`(可选)放在发行说明最前面,后面自动附上安装说明、系统要求和 SHA-256。
 
 ## 面板
 
@@ -248,6 +267,7 @@ docs/screenshots/     # README 用的界面截图(六个面板 + 历史大图窗
 scripts/
 ├── build_app.sh       # 打包 .app(含图标);--install 装到 /Applications
 ├── make_icon.sh       # 母版 → AppIcon.icns(sips + iconutil)
+├── release.sh         # 本地打包发布:zip + sha256,tag + gh release(不用 Actions)
 └── icon/              # 重新合成母版的工具(mask.swift 连续圆角蒙版 / compose.py 合成)
 src/
 ├── main.rs            # 仅进程引导:无界面自检 → gpui application().run(AppState::start)
