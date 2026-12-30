@@ -21,7 +21,6 @@ use objc2::msg_send;
 use objc2::AnyThread;
 
 use objc2::rc::Retained;
-use objc2_app_kit::NSStatusBarButton;
 use objc2_foundation::NSInteger;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -479,28 +478,24 @@ fn show_context_menu(state: &Rc<AppState>, kind: ItemKind, x: f64, y: f64) {
     let menu_send = menu_ptr as usize;
     // Default: screen coordinates (nil view). Debug modes: "view" anchors to
     // the button, "mouse" pops at the pointer.
+    // Default: the explicit screen coordinates (nil view). Debug mode "item":
+    // the anchor a real right-click computes.
     let mode = std::env::var("MACMON_MENU_MODE").unwrap_or_default();
-    let button = state
-        .items
-        .borrow()
-        .as_ref()
-        .and_then(|g| g.button(kind, mtm));
-    let button_send = button.as_ref().map(|b| Retained::as_ptr(b) as usize);
-    if button_send.is_some() {
-        std::mem::forget(button);
-    }
+    let item_anchor = state.items.borrow().as_ref().and_then(|g| g.menu_anchor(kind, mtm));
     let debug = std::env::var("MACMON_DEBUG").is_ok();
     let cancel_after = std::env::var("MACMON_MENU_CANCEL")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_secs);
     if let Some(d) = cancel_after {
-        // Debug aid: the menu tracks modally, so cancel it from a timer.
-        let ptr = menu_ptr as usize;
+        // Debug aid: the menu tracks modally, so cancel it from a timer. The
+        // timer owns a reference, so the menu outlives however it was shown.
+        let extra = unsafe { Retained::retain(menu_ptr) };
+        let ptr = extra.map(|m| Retained::into_raw(m) as usize).unwrap_or(0);
         let _ = dispatch2::DispatchQueue::main().after(
             dispatch2::DispatchTime::try_from(d).unwrap(),
             move || {
-                if let Some(m) = unsafe { Retained::retain(ptr as *mut NSMenu) } {
+                if let Some(m) = unsafe { Retained::from_raw(ptr as *mut NSMenu) } {
                     m.cancelTracking();
                 }
             },
@@ -511,18 +506,11 @@ fn show_context_menu(state: &Rc<AppState>, kind: ItemKind, x: f64, y: f64) {
             if debug {
                 eprintln!("popping up context menu at ({x:.0}, {y:.0})");
             }
-            let ok = if mode == "view" {
-                if let Some(b) = button_send.and_then(|p| unsafe { Retained::from_raw(p as *mut NSStatusBarButton) }) {
-                    menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, 0.0), Some(&b))
-                } else {
-                    false
-                }
-            } else if mode == "mouse" {
-                let m = objc2_app_kit::NSEvent::mouseLocation();
-                menu.popUpMenuPositioningItem_atLocation_inView(None, m, None)
-            } else {
-                menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), None)
+            let (x, y) = match (mode.as_str(), item_anchor) {
+                ("item", Some((ax, ay))) => (ax, ay),
+                _ => (x, y),
             };
+            let ok = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), None);
             if debug {
                 eprintln!("context menu closed (mode={mode} ok={ok})");
             }
