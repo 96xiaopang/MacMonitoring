@@ -83,6 +83,8 @@ pub(crate) struct Palette {
     pub(crate) icon_on: Hsla,
     /// Opaque-ish background for the chart hover readout.
     pub(crate) tip: Hsla,
+    /// Opaque window background (the settings window).
+    pub(crate) window_bg: Hsla,
 }
 
 fn rgba(hex: u32) -> Hsla {
@@ -113,6 +115,7 @@ impl Palette {
                 tab_hover: rgba(0xffffff14),
                 icon_on: rgb(0xffffff),
                 tip: rgba(0x2c2c30f2),
+                window_bg: rgb(0x1c1c1e),
             }
         } else {
             Self {
@@ -132,6 +135,7 @@ impl Palette {
                 tab_hover: rgba(0x0000000d),
                 icon_on: rgb(0xffffff),
                 tip: rgba(0xfafafaf7),
+                window_bg: rgb(0xf5f5f7),
             }
         }
     }
@@ -489,6 +493,13 @@ pub struct ChartHover {
 
 pub type HoverCell = Rc<std::cell::RefCell<ChartHover>>;
 
+/// A view whose charts share one hover state (the panel, the history window).
+/// Chart mouse handlers are registered with `cx.listener`, so the state is
+/// mutated through the owning entity and the repaint is a `cx.notify()`.
+pub trait HoverHost {
+    fn hover_cell(&self) -> &HoverCell;
+}
+
 struct Trace {
     series: Vec<f32>,
     y_max: f32,
@@ -562,7 +573,7 @@ pub type FmtValue = Rc<dyn Fn(f32) -> String>;
 /// cursor line, dots on each curve, and a readout with the values at that
 /// moment (relative age + one row per labeled series).
 #[allow(clippy::too_many_arguments)]
-fn chart(
+fn chart<C: Render + HoverHost + 'static>(
     key: &'static str,
     traces: Vec<Trace>,
     height: f32,
@@ -570,6 +581,7 @@ fn chart(
     vertical_grid: bool,
     fmt: FmtValue,
     hover: &HoverCell,
+    cx: &mut Context<C>,
     step: u64,
 ) -> Stateful<Div> {
     let (bg, grid, dim) = (pal.chart_bg, pal.grid, pal.dim);
@@ -617,7 +629,12 @@ fn chart(
 
     let canvas_el = canvas(
         move |bounds, _window, _cx| {
-            hover_for_layout.borrow_mut().bounds.insert(key.to_string(), bounds);
+            {
+                let mut st = hover_for_layout.borrow_mut();
+                if st.bounds.get(key) != Some(&bounds) {
+                    st.bounds.insert(key.to_string(), bounds);
+                }
+            }
             let w = bounds.size.width;
             let h = bounds.size.height;
             let mut built = Vec::with_capacity(traces.len());
@@ -776,44 +793,37 @@ fn chart(
         .relative()
         .w_full()
         .h(px(disp_h))
-        .on_mouse_move({
-            let hover = hover.clone();
-            move |ev: &MouseMoveEvent, _window, _cx| {
-                let mut st = hover.borrow_mut();
-                if st.key != key {
-                    st.key = key.to_string();
-                    st.x = 0.0;
-                    st.inside = false;
-                }
-                let inside = st
-                    .bounds
-                    .get(key)
-                    .is_some_and(|b| b.contains(&ev.position));
-                if inside {
-                    st.x = f32::from(ev.position.x - st.bounds.get(key).unwrap().origin.x);
-                }
-                let changed = st.inside != inside || inside;
-                if inside && !st.inside {
-                    st.want_open = Some(key.to_string());
-                }
-                st.inside = inside;
+        .on_mouse_move(cx.listener(move |this: &mut C, ev: &MouseMoveEvent, _window, cx| {
+            let hover = this.hover_cell();
+            let mut st = hover.borrow_mut();
+            if st.key != key {
+                st.key = key.to_string();
+                st.x = 0.0;
+                st.inside = false;
+            }
+            let inside = st.bounds.get(key).is_some_and(|b| b.contains(&ev.position));
+            if inside {
+                st.x = f32::from(ev.position.x - st.bounds.get(key).unwrap().origin.x);
+            }
+            let changed = st.inside != inside || inside;
+            if inside && !st.inside {
+                st.want_open = Some(key.to_string());
+            }
+            st.inside = inside;
+            drop(st);
+            if changed {
+                cx.notify();
+            }
+        }))
+        .on_mouse_exit(cx.listener(move |this: &mut C, _ev: &MouseExitEvent, _window, cx| {
+            let hover = this.hover_cell();
+            let mut st = hover.borrow_mut();
+            if st.key == key && st.inside {
+                st.inside = false;
                 drop(st);
-                if changed {
-                    _window.refresh();
-                }
+                cx.notify();
             }
-        })
-        .on_mouse_exit({
-            let hover = hover.clone();
-            move |_ev: &MouseExitEvent, window, _cx| {
-                let mut st = hover.borrow_mut();
-                if st.key == key && st.inside {
-                    st.inside = false;
-                    drop(st);
-                    window.refresh();
-                }
-            }
-        })
+        }))
         .child(canvas_el)
         .children(tip);
 
@@ -1004,6 +1014,12 @@ impl HistoryWindow {
     }
 }
 
+impl HoverHost for HistoryWindow {
+    fn hover_cell(&self) -> &HoverCell {
+        &self.hover
+    }
+}
+
 impl Render for HistoryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
@@ -1088,7 +1104,7 @@ impl Render for HistoryWindow {
                             .text_align(TextAlign::Right)
                             .children(y_labels.into_iter().map(|l| div().child(l))),
                     )
-                    .child(div().flex_1().h_full().child(chart("big", traces, 230.0, &pal, true, fmt, &self.hover, step))),
+                    .child(div().flex_1().h_full().child(chart("big", traces, 230.0, &pal, true, fmt, &self.hover, cx, step))),
             )
             // X axis.
             .child(
@@ -1112,6 +1128,12 @@ pub struct Panel {
     expanded: HashSet<SensorGroup>,
     /// Shared chart hover state (cursor line + readout + dwell timer).
     hover: HoverCell,
+}
+
+impl HoverHost for Panel {
+    fn hover_cell(&self) -> &HoverCell {
+        &self.hover
+    }
 }
 
 impl Panel {
@@ -1179,12 +1201,12 @@ impl Render for Panel {
         let mut body = div().flex().flex_col().pb(px(6.0));
         if let Some(s) = &hist.last {
             body = match self.kind {
-                PanelKind::Cpu => self.render_cpu(s, &hist, &pal, body),
-                PanelKind::Memory => self.render_memory(s, &hist, &pal, body),
-                PanelKind::Disk => self.render_disk(s, &hist, &pal, body),
-                PanelKind::Network => self.render_network(s, &hist, &pal, body),
+                PanelKind::Cpu => self.render_cpu(cx, s, &hist, &pal, body),
+                PanelKind::Memory => self.render_memory(cx, s, &hist, &pal, body),
+                PanelKind::Disk => self.render_disk(cx, s, &hist, &pal, body),
+                PanelKind::Network => self.render_network(cx, s, &hist, &pal, body),
                 PanelKind::Sensors => self.render_sensors(s, &hist, cx, &pal, body),
-                PanelKind::Battery => self.render_battery(s, &hist, &pal, body),
+                PanelKind::Battery => self.render_battery(cx, s, &hist, &pal, body),
             };
         } else {
             body = body.child(
@@ -1246,7 +1268,7 @@ impl Panel {
 
     // ----- CPU -----
 
-    fn render_cpu(&self, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
+    fn render_cpu(&self, cx: &mut Context<Self>, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
         let total = (s.cpu.user + s.cpu.system) * 100.0;
         let user = hist.cpu_user.last().unwrap_or(0.0);
         let system = hist.cpu_system.last().unwrap_or(0.0);
@@ -1264,6 +1286,7 @@ impl Panel {
                 false,
                 Rc::new(|v| format!("{v:.0}%")),
                 &self.hover,
+                cx,
                 2,
             )));
 
@@ -1330,6 +1353,7 @@ impl Panel {
                 false,
                 Rc::new(|v| format!("{v:.2}")),
                 &self.hover,
+                cx,
                 2,
             )))
             .child(row("1 分钟", &format!("{:.2}", s.loadavg[0]), pal).id("la1"))
@@ -1343,7 +1367,7 @@ impl Panel {
 
     // ----- Memory -----
 
-    fn render_memory(&self, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
+    fn render_memory(&self, cx: &mut Context<Self>, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
         let total = s.mem.total as f64;
         root
             .child(title("内存", pal))
@@ -1409,13 +1433,14 @@ impl Panel {
                 false,
                 Rc::new(|v| format!("{v:.0}%")),
                 &self.hover,
+                cx,
                 2,
             )))
     }
 
     // ----- Disk -----
 
-    fn render_disk(&self, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
+    fn render_disk(&self, cx: &mut Context<Self>, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
         let mut root = root.child(title("磁盘", pal));
         if let Some((used, total)) = root_volume() {
             root = root
@@ -1472,6 +1497,7 @@ impl Panel {
                 false,
                 Rc::new(|v| fmt_rate(f64::from(v))),
                 &self.hover,
+                cx,
                 2,
             )))
             .child(
@@ -1520,7 +1546,7 @@ impl Panel {
 
     // ----- Network -----
 
-    fn render_network(&self, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
+    fn render_network(&self, cx: &mut Context<Self>, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
         let mut root = root.child(title("网络", pal));
         root = root.child(match public_ip() {
             Some(p) => {
@@ -1582,6 +1608,7 @@ impl Panel {
                 true,
                 Rc::new(|v| fmt_bytes(f64::from(v))),
                 &self.hover,
+                cx,
                 2,
             )))
             .child(
@@ -1666,11 +1693,20 @@ impl Panel {
             .take(7)
             .map(|p| (p.name.clone(), fmt_bytes(p.net_tx), fmt_bytes(p.net_rx)))
             .collect();
+        // The table needs two nettop runs (rates are deltas): say so instead
+        // of leaving a hole where the section will be.
+        root = root.child(divider(pal)).child(title("进程", pal));
         if !rows.is_empty() {
-            root = root
-                .child(divider(pal))
-                .child(title("进程", pal))
-                .child(proc_table("↑", "↓", &rows, pal));
+            root = root.child(proc_table("↑", "↓", &rows, pal));
+        } else {
+            let note = if s.net_procs_ready { "无网络活动" } else { "采样中…" };
+            root = root.child(
+                div()
+                    .py(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(pal.dim)
+                    .child(note),
+            );
         }
         root
     }
@@ -1736,6 +1772,7 @@ impl Panel {
                         false,
                         fmt,
                         &self.hover,
+                cx,
                         2,
                     )));
                 }
@@ -1809,7 +1846,7 @@ impl Panel {
 
     // ----- Battery -----
 
-    fn render_battery(&self, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
+    fn render_battery(&self, cx: &mut Context<Self>, s: &Sample, hist: &History, pal: &Palette, root: Div) -> Div {
         let b = &s.battery;
         let mut root = root.child(title("电池", pal));
         if !b.present {
@@ -1871,6 +1908,7 @@ impl Panel {
                 false,
                 Rc::new(|v| format!("{v:.0}%")),
                 &self.hover,
+                cx,
                 2,
             )))
             .child(
@@ -1928,6 +1966,7 @@ impl Panel {
                 false,
                 Rc::new(|v| format!("{v:.1} W")),
                 &self.hover,
+                cx,
                 2,
             )))
             .child(row("电压", &format!("{:.3} V", b.volts), pal).id("b-v"))

@@ -31,9 +31,9 @@ impl Render for SettingsView {
         let s = self.store.get();
         let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
         let pal = Palette::for_appearance(dark);
-        let (text, dim, title_c, divider, track, on) =
-            (pal.text, pal.dim, pal.title, pal.divider, pal.track, pal.blue);
-        let bg = if dark { rgb(0x1c1c1e) } else { rgb(0xf5f5f7) };
+        let (text, dim, title_c, divider, track, on, bg, red) = (
+            pal.text, pal.dim, pal.title, pal.divider, pal.track, pal.blue, pal.window_bg, pal.red,
+        );
 
         // Section header with a hairline above, like System Settings.
         let section = |t: &str| {
@@ -59,7 +59,7 @@ impl Render for SettingsView {
                 .justify_between()
                 .py(px(6.0))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(move |this, _, _window, cx| {
                     this.store.update(|s| match key_val.as_str() {
                         "show_net" => s.show_net = !s.show_net,
                         "show_temp" => s.show_temp = !s.show_temp,
@@ -79,7 +79,7 @@ impl Render for SettingsView {
                     });
                     let cur = this.store.get();
                     (this.apply.clone())(&cur, cx);
-                    window.refresh();
+                    cx.notify();
                 }))
                 .child(
                     div().flex().flex_col()
@@ -107,11 +107,11 @@ impl Render for SettingsView {
                             .cursor_pointer()
                             .text_color(if selected { Hsla::from(rgb(0xffffff)) } else { dim })
                             .bg(if selected { on } else { track })
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.store.update(|s| s.interval = v);
                                 let cur = this.store.get();
                                 (this.apply.clone())(&cur, cx);
-                                window.refresh();
+                                cx.notify();
                             }))
                             .child(format!("{v} 秒"))
                     })),
@@ -144,7 +144,7 @@ impl Render for SettingsView {
                 Some(Err(m)) => div()
                     .pb(px(6.0))
                     .text_size(px(11.0))
-                    .text_color(rgb(0xff3b30))
+                    .text_color(red)
                     .child(m.clone()),
                 _ => div(),
             })

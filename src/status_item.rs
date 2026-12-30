@@ -170,16 +170,6 @@ impl StatusItemGroup {
         }
     }
 
-    /// Show or hide one item (hidden = zero length; the item stays alive so
-    /// toggling back is instant and Bartender keeps its position).
-    pub fn set_visible(&mut self, kind: ItemKind, on: bool) {
-        for (k, item) in &self.items {
-            if *k == kind {
-                item.setLength(if on { NSVariableStatusItemLength } else { 0.0 });
-            }
-        }
-    }
-
     /// Apply the persisted visibility settings (call right after install).
     pub fn apply_visibility(&mut self, s: &crate::settings::Settings) {
         for (k, item) in &self.items {

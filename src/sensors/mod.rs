@@ -75,6 +75,9 @@ pub struct Sample {
     pub ifaces: Vec<IfInfo>,
     pub disk: DiskRates,
     pub battery: BatteryInfo,
+    /// Per-process network rates are deltas between two nettop runs; true
+    /// once a run had a previous one to diff against (false: "sampling…").
+    pub net_procs_ready: bool,
     pub sensors: Vec<SensorReading>,
     pub power: Power,
     pub loadavg: [f64; 3],
@@ -216,6 +219,9 @@ pub struct Sampler {
     last: Option<Instant>,
     /// Per-pid cumulative net bytes from the previous nettop run.
     net_prev: HashMap<i32, (u64, u64)>,
+    /// The slow-changing readings (SMC sensors, power, GPU) and when they
+    /// were last taken; idle they're refreshed every few ticks, not each one.
+    slow: Option<(Vec<SensorReading>, Power, gpu::GpuInfo)>,
 }
 
 impl Sampler {
@@ -234,6 +240,7 @@ impl Sampler {
             smc_keys,
             last: None,
             net_prev: HashMap::new(),
+            slow: None,
         }
     }
 
@@ -241,7 +248,15 @@ impl Sampler {
     /// (bytes_in, bytes_out); rates come from the delta between runs.
     /// `procs`: sample per-process stats (a scan of every process — only
     /// needed while a panel that lists processes is open).
-    pub fn sample(&mut self, per_net: HashMap<i32, (u64, u64)>, procs: bool) -> Sample {
+    /// `slow`: refresh the SMC sensors, power and GPU now (they cost ~17 ms
+    /// a tick; temperatures and fans move slowly, so idle they're refreshed
+    /// every few ticks and the last readings reused in between).
+    pub fn sample(
+        &mut self,
+        per_net: HashMap<i32, (u64, u64)>,
+        procs: bool,
+        slow: bool,
+    ) -> Sample {
         let now = Instant::now();
         let dt = self
             .last
@@ -249,13 +264,28 @@ impl Sampler {
             .unwrap_or(0.0);
         self.last = Some(now);
 
+        // Per-reader timing for MACMON_DEBUG ("what does a tick cost").
+        let debug = std::env::var_os("MACMON_DEBUG").is_some();
+        let lap = |what: &str, t: &mut Instant| {
+            if debug {
+                eprintln!("  {what:<8} {}µs", t.elapsed().as_micros());
+            }
+            *t = Instant::now();
+        };
+        let mut t = Instant::now();
         let (cpu, cpu_cores) = self.cpu.sample();
+        lap("cpu", &mut t);
         let (mem, pages) = self.mem.sample();
+        lap("mem", &mut t);
         let (net, ifaces) = self.net.sample(dt);
+        lap("net", &mut t);
         let disk = self.disk.sample(dt);
+        lap("disk", &mut t);
         let mut procs = if procs { self.procs.sample() } else { Vec::new() };
+        lap("procs", &mut t);
 
         // Merge per-process network rates from the nettop deltas.
+        let net_procs_ready = !self.net_prev.is_empty() && !per_net.is_empty();
         {
             let dtg = dt.max(0.001);
             for p in &mut procs {
@@ -269,35 +299,50 @@ impl Sampler {
             self.net_prev = per_net;
         }
 
-        let mut sensors = Vec::new();
-        let mut power = Power::default();
-        if let (Some(conn), Some(keys)) = (self.smc.as_ref(), self.smc_keys.as_ref()) {
-            for sk in &keys.sensors {
-                if let Some(v) = conn.read_key(sk.key).and_then(|v| v.as_f64()) {
-                    sensors.push(SensorReading {
-                        label: sk.label.clone(),
-                        value: v,
-                        unit: sk.unit,
-                        domain: sk.domain,
-                        group: sk.group,
-                    });
+        if slow {
+            let mut sensors = Vec::new();
+            let mut power = Power::default();
+            if let (Some(conn), Some(keys)) = (self.smc.as_ref(), self.smc_keys.as_ref()) {
+                for sk in &keys.sensors {
+                    if let Some(v) = conn.read_key(sk.key).and_then(|v| v.as_f64()) {
+                        sensors.push(SensorReading {
+                            label: sk.label.clone(),
+                            value: v,
+                            unit: sk.unit,
+                            domain: sk.domain,
+                            group: sk.group,
+                        });
+                    }
                 }
+                lap("smc", &mut t);
+                power.system = read(conn, *b"PSTR");
+                power.cpu = read(conn, *b"PCPC").or_else(|| read(conn, *b"PHPC"));
+                power.gpu = read(conn, *b"PCGC").or_else(|| max_reading(conn, &keys.power_gpu));
+                lap("power", &mut t);
             }
-            power.system = read(conn, *b"PSTR");
-            power.cpu = read(conn, *b"PCPC").or_else(|| read(conn, *b"PHPC"));
-            power.gpu = read(conn, *b"PCGC").or_else(|| max_reading(conn, &keys.power_gpu));
+            let gpu = self.gpu.sample();
+            lap("gpu", &mut t);
+            self.slow = Some((sensors, power, gpu));
         }
+        let (sensors, power, gpu) = match self.slow.take() {
+            Some(v) => v,
+            None => (Vec::new(), Power::default(), self.gpu.sample()),
+        };
+        self.slow = Some((sensors.clone(), power.clone(), gpu));
+        let battery = self.battery.sample();
+        lap("battery", &mut t);
 
         Sample {
             cpu,
             cpu_cores,
-            gpu: self.gpu.sample(),
+            gpu,
             mem,
             pages,
             net,
             ifaces,
             disk,
-            battery: self.battery.sample(),
+            battery,
+            net_procs_ready,
             sensors,
             power,
             loadavg: cpu::loadavg(),

@@ -66,6 +66,34 @@ scripts/build_app.sh --install      # …并复制到 /Applications
 面板位置:按图标所在显示器定位,贴在其正下方;图标被 Bartender 收起时,面板挂在菜单栏下方、
 鼠标所在位置。
 
+## 架构(对照 gpui-kit 文档)
+
+按 gpui-kit 的[编码指南](https://gpui-kit.com/zh-CN/docs/coding-guides)、
+[Entity](https://gpui-kit.com/zh-CN/docs/entity)、[Task](https://gpui-kit.com/zh-CN/docs/task)、
+[Render](https://gpui-kit.com/zh-CN/docs/render)、[Window](https://gpui-kit.com/zh-CN/docs/window)
+与 [FPS/空闲开销](https://gpui-kit.com/zh-CN/docs/fps) 整理:
+
+- **状态收敛在应用模型里**:`AppState`(app.rs)字段全部私有,对外只有方法(开/关面板、切换图标、
+  设置、轮询…)。`main.rs` 只剩引导,`diag.rs` 放环境变量自检。窗口数据(`Entity<Panel>`、
+  `Entity<HistoryWindow>`、`Entity<SettingsView>`)由模型持有强句柄。
+- **长驻任务由所有者持有**:采样循环、轮询循环、公网 IP 查询的 `Task` 句柄都存在 `AppState.tasks`,
+  不再 `detach`(文档:长驻工作应由所有者保存句柄,丢弃即取消;仅一次性任务才 detach)。
+- **空闲不轮询**:**用通道唤醒**——采样循环 `select(2s 定时器, 唤醒通道)`,面板一打开立即
+  `kick_sampler()` 并在 0.5s 后再补一拍(进程速率需要两次 nettop 差分);轮询循环有面板时 120ms,
+  没有面板时睡 2s(菜单请求、面板打开也会通过通道立即唤醒)。前台应用切换检查只在有面板时做。
+  空闲实测 `top` 约 0.2~0.5%(单核),之前 ~0.8~1.5%。
+- **刷新用 `cx.notify()` 而不是 `window.refresh()`**:每次采样后对打开面板/大图窗口各自的 Entity
+  `notify`(文档:`notify` 标记该视图脏,`refresh` 是整个窗口);设置窗口的开关也改成了 `cx.notify()`。
+- **图表悬停走 Entity 上下文**:`chart()` 是 `fn chart<C: Render + HoverHost>` 泛型,鼠标移动/离开
+  用 `cx.listener` 改所属 Entity 的悬停状态并 `cx.notify()`,不再共享匿名 `Rc<RefCell>` + `window.refresh()`。
+  canvas 里记录图表矩形只在 bounds 变化时写入(paint 阶段不做无谓的状态修改)。
+- **调色板集中**:所有颜色来自 `Palette::for_appearance(dark)`(设置窗口也不例外),不在各处散写 hex。
+- **慢速传感器节流**:SMC 温度/风扇/功率/GPU 一次采样要 ~17ms(每个 key 一次 IOKit 调用);空闲时每 3 拍
+  (≈6s)读一次,中间复用上次值,面板打开时每拍都读。nettop(子进程)与全进程扫描只在对应面板打开时运行,
+  进程名按 pid 缓存(`proc_pidpath` 是一次 sysctl)。
+- **右键菜单**:原生 `NSMenu` 经 `NSStatusItem.popUpStatusItemMenu:` 由系统定位;菜单项回调在 AppKit 的
+  模态跟踪里运行、不在 gpui update 中,所以只把请求入队并唤醒轮询任务,由它在 `App::update` 里执行。
+
 ## 实现原理
 
 实现方式对照了 iStat Menus(逆向其 arm64 二进制确认了各传感器使用的系统接口):
@@ -172,7 +200,10 @@ MACMON_PROC_TEST=1 cargo run       # 两次采样(间隔 2 秒)打印 CPU 最高
 
 ```
 src/
-├── main.rs            # gpui 应用引导、采样循环、面板/大图窗口/设置窗口的开关与定位、右键菜单
+├── main.rs            # 仅进程引导:无界面自检 → gpui application().run(AppState::start)
+├── app.rs             # 应用模型 AppState:信息所有状态(历史/状态栏项/面板/大图/设置窗口)+ 全部操作
+│                      #   采样循环与轮询循环由它持有(Task 句柄), 用通道唤醒; tick 用 cx.notify()
+├── diag.rs            # MACMON_* 环境变量诊断与自检(无鼠标驱动界面/传感器自检/dump)
 ├── status_item.rs     # 多 NSStatusItem(handler 绘制的模板图 / 文本图标)+ 左右键转发 + 面板锚点计算
 ├── spark.rs           # 纯 Rust RGBA 光栅化(柱状图/填充条)
 ├── panel.rs           # 六个 GPUI 面板(CPU/内存/磁盘/网络/传感器/电池)+ 自绘图表 + 大图历史窗口
