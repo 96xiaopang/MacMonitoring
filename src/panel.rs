@@ -672,8 +672,11 @@ fn chart(
                 window.paint_quad(fill(Bounds::new(point(bounds.origin.x, y), size(w, px(1.0))), grid));
             }
             if vertical_grid {
-                for i in 1..16 {
-                    let x = bounds.origin.x + w * (i as f32 / 16.0);
+                // 8 columns is iStat's density for the big graph; the panel's
+                // small net chart keeps the finer 16.
+                let cols = if key == "big" { 8 } else { 16 };
+                for i in 1..cols {
+                    let x = bounds.origin.x + w * (i as f32 / cols as f32);
                     window.paint_quad(fill(Bounds::new(point(x, bounds.origin.y), size(px(1.0), h)), grid));
                 }
             }
@@ -1025,10 +1028,10 @@ impl Render for HistoryWindow {
         let tab = |label: &'static str, r: TimeRange, selected: bool, cx: &mut Context<Self>| {
             div()
                 .id(SharedString::from(format!("hist-range-{r:?}")))
-                .px(px(11.0))
-                .py(px(4.0))
-                .rounded(px(5.0))
-                .text_size(px(11.5))
+                .px(px(8.0))
+                .py(px(2.5))
+                .rounded(px(4.0))
+                .text_size(px(10.5))
                 .cursor_pointer()
                 .text_color(if selected { pal.icon_on } else { pal.dim })
                 .bg(if selected { pal.tab_active } else { pal.tab_hover })
@@ -1046,15 +1049,15 @@ impl Render for HistoryWindow {
             .bg(pal.surface)
             .text_size(px(12.0))
             .text_color(pal.text)
-            .p(px(14.0))
-            .gap(px(10.0))
+            .p(px(10.0))
+            .gap(px(6.0))
             // Header: title + range buttons.
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(self.kind.title().to_string()))
+                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).child(self.kind.title().to_string()))
                     .child(
                         div()
                             .flex()
@@ -1078,21 +1081,21 @@ impl Render for HistoryWindow {
                             .flex()
                             .flex_col()
                             .justify_between()
-                            .w(px(56.0))
-                            .text_size(px(10.0))
+                            .w(px(50.0))
+                            .text_size(px(9.0))
                             .text_color(pal.dim)
                             .text_align(TextAlign::Right)
                             .children(y_labels.into_iter().map(|l| div().child(l))),
                     )
-                    .child(div().flex_1().h_full().child(chart("big", traces, 400.0, &pal, true, fmt, &self.hover, step))),
+                    .child(div().flex_1().h_full().child(chart("big", traces, 230.0, &pal, true, fmt, &self.hover, step))),
             )
             // X axis.
             .child(
                 div()
                     .flex()
                     .justify_between()
-                    .ml(px(64.0))
-                    .text_size(px(10.0))
+                    .ml(px(58.0))
+                    .text_size(px(9.0))
                     .text_color(pal.dim)
                     .children(x_labels.into_iter().map(|l| div().child(l))),
             )

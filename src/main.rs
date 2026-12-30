@@ -218,7 +218,8 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
         return;
     }
     let Some(anchor) = panel_anchor_for(state, panel_kind) else { return };
-    let (hw, hh) = (900.0f64, 560.0f64);
+    // iStat's big graph is about this size — compact, beside the panel.
+    let (hw, hh) = (560.0f64, 330.0f64);
     let x = if anchor.0 >= hw + 24.0 { anchor.0 - hw - 8.0 } else { anchor.0 + anchor.2 + 8.0 };
     let y = anchor.1;
     let options = WindowOptions {
