@@ -8,7 +8,6 @@
 //! from the same code location collide (e.g. a "GPU" title painting "CPU").
 
 use std::collections::HashSet;
-use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -988,10 +987,6 @@ pub struct HistoryWindow {
     history: Arc<Mutex<History>>,
     range: TimeRange,
     hover: HoverCell,
-    /// Set when the pointer leaves the window; the poll task closes it (the
-    /// window must not remove itself, or the app keeps a dead handle and
-    /// never reopens it).
-    pub left: Rc<Cell<bool>>,
 }
 
 /// Chrome above the plot in the history window: padding + header + gap.
@@ -999,13 +994,12 @@ pub struct HistoryWindow {
 pub const HISTORY_PLOT_TOP: f32 = 10.0 + 23.0 + 6.0;
 
 impl HistoryWindow {
-    pub fn new(kind: ChartKind, history: Arc<Mutex<History>>, left: Rc<Cell<bool>>) -> Self {
+    pub fn new(kind: ChartKind, history: Arc<Mutex<History>>) -> Self {
         Self {
             kind,
             history,
             range: TimeRange::H1,
             hover: Rc::new(std::cell::RefCell::new(ChartHover { key: "big".into(), ..Default::default() })),
-            left,
         }
     }
 }
@@ -1106,12 +1100,7 @@ impl Render for HistoryWindow {
                     .text_color(pal.dim)
                     .children(x_labels.into_iter().map(|l| div().child(l))),
             )
-            .on_mouse_exit(cx.listener(|this, _ev, _window, _cx| {
-                // iStat closes the big graph when the pointer leaves it; the
-                // poll task does the actual close so the app state stays sane.
-                this.left.set(true);
-                _cx.notify();
-            }))
+
     }
 }
 
@@ -1135,9 +1124,6 @@ impl Panel {
         }
     }
 
-    /// The chart the pointer has dwelt on long enough to open its history
-    /// window, if any. `mark_opened` stops it from re-opening until the
-    /// pointer leaves and re-enters.
     /// Take the pending "pointer entered chart X" request, with the small
     /// chart's window-local top y and height (the history window aligns its
     /// plot area to it). None if nothing is pending.
@@ -1164,9 +1150,23 @@ impl Panel {
         st.want_open = Some(key.to_string());
     }
 
-    /// Debug (MACMON_HOVER_TEST): pretend the pointer left the charts.
-    pub fn debug_leave(&self) {
-        self.hover.borrow_mut().inside = false;
+    /// The charts' rects in window coordinates (x, y, w, h; origin top-left)
+    /// — what was last painted.
+    pub fn chart_rects(&self) -> Vec<(f32, f32, f32, f32)> {
+        self.hover
+            .borrow()
+            .bounds
+            .values()
+            .map(|b| (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)))
+            .collect()
+    }
+
+    /// The pointer is off every chart (the global position says so, even if
+    /// no mouse-exit event reached the chart): drop the hover state.
+    pub fn pointer_left_charts(&self) {
+        let mut st = self.hover.borrow_mut();
+        st.inside = false;
+        st.want_open = None;
     }
 }
 

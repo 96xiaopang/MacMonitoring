@@ -62,8 +62,6 @@ struct AppState {
     history_frame: RefCell<Option<(f64, f64, f64, f64)>>,
     /// Requests from the (modal) context menu, drained by the poll task.
     menu_requests: RefCell<Vec<MenuRequest>>,
-    /// Set by the history window when the pointer leaves it (the poll closes it).
-    history_left: Rc<Cell<bool>>,
     /// pid of the frontmost app at the previous poll (0 = unknown).
     frontmost: Cell<i32>,
 }
@@ -107,7 +105,6 @@ fn main() {
             settings_win: RefCell::new(None),
             history_frame: RefCell::new(None),
             menu_requests: RefCell::new(Vec::new()),
-            history_left: Rc::new(Cell::new(false)),
             frontmost: Cell::new(0),
         });
 
@@ -274,7 +271,7 @@ fn main() {
                 let leave = |cx: &mut App| {
                     let view = state.panel.borrow().as_ref().map(|(_, _, v)| v.clone());
                     if let Some(v) = view {
-                        v.update(cx, |p, _| p.debug_leave());
+                        v.update(cx, |p, _| p.pointer_left_charts());
                     }
                 };
                 // (handle id, still known to AppKit) of the history window.
@@ -306,20 +303,19 @@ fn main() {
                 let third = cx.update(hist);
                 ok &= step(3, "re-enter", third, true);
                 ok &= id(third) != id(first) && second.is_none();
-                // 4. still on the chart, window reports the pointer left it
-                //    (pointer went straight from the window onto the chart)
-                //    → stays open, same window
-                state.history_left.set(true);
+                // 4. pointer off the chart but inside the history window
+                //    (crossed from the small graph onto the big one) → stays
+                let _ = cx.update(leave);
+                HOVER_TEST_IN_HIST.store(true, Ordering::Relaxed);
                 pause(1).await;
                 let fourth = cx.update(hist);
-                ok &= step(4, "window mouse-exit while on chart", fourth, true);
+                ok &= step(4, "pointer on the big graph", fourth, true);
                 ok &= id(fourth) == id(third);
-                // 5. pointer leaves both (window reports it) → closes
-                let _ = cx.update(leave);
-                state.history_left.set(true);
+                // 5. pointer leaves both → closes
+                HOVER_TEST_IN_HIST.store(false, Ordering::Relaxed);
                 pause(1).await;
                 let fifth = cx.update(hist);
-                ok &= step(5, "leave via window exit", fifth, false);
+                ok &= step(5, "pointer off both", fifth, false);
                 // 6. the window dies behind the poll's back (the old bug) →
                 //    re-enter must still reopen
                 let _ = cx.update(|cx| enter(cx, "net"));
@@ -336,11 +332,30 @@ fn main() {
                 let seventh = cx.update(hist);
                 ok &= step(7, "after silent death + re-enter", seventh, true);
                 ok &= id(seventh).is_some() && id(seventh) != id(sixth);
-                // 8. close the panel → the history window goes with it
+                // 8. the stale-hover bug: the chart still says "inside" (no
+                //    mouse-exit arrived) while the real pointer is elsewhere →
+                //    the poll must close the window and clear the state
+                let _ = cx.update(|cx| enter(cx, "net"));
+                pause(1).await;
+                let before = cx.update(hist);
+                HOVER_TEST_ON.store(false, Ordering::Relaxed);
+                pause(1).await;
+                let (eighth, stale) = cx.update(|cx| {
+                    let open = state.panel.borrow().as_ref().map(|(_, _, v)| v.clone());
+                    let stale = open.map(|v| v.read(cx).pointer_on_chart()).unwrap_or(false);
+                    (hist(cx), stale)
+                });
+                HOVER_TEST_ON.store(true, Ordering::Relaxed);
+                ok &= step(8, "stale hover cleared, real pointer elsewhere", eighth, false);
+                eprintln!("HOVER-TEST 8 hover state still inside? {stale} (window was open before: {})", before.is_some());
+                ok &= before.is_some() && !stale;
+                // 9. close the panel → the history window goes with it
+                let _ = cx.update(|cx| enter(cx, "net"));
+                pause(1).await;
                 let _ = cx.update(|cx| close_panel(cx, &state));
                 pause(1).await;
-                let eighth = cx.update(hist);
-                ok &= step(8, "panel closed", eighth, false);
+                let ninth = cx.update(hist);
+                ok &= step(9, "panel closed", ninth, false);
                 eprintln!("HOVER-TEST VERDICT {}", if ok { "OK" } else { "FAIL" });
                 std::process::exit(if ok { 0 } else { 1 });
             })
@@ -627,7 +642,6 @@ fn close_history_window(cx: &mut App, state: &Rc<AppState>) {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
     *state.history_frame.borrow_mut() = None;
-    state.history_left.set(false);
 }
 
 /// Close the open panel (and its history window), if any.
@@ -667,13 +681,13 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
         open
     };
     // Close when the pointer is neither on a panel chart nor inside the
-    // history window itself (switching apps / clicking elsewhere included).
-    let on_chart = view.read(cx).pointer_on_chart();
+    // history window (switching apps / clicking elsewhere included). Both
+    // answers come from the *global* pointer position against the real
+    // rects — hover events alone can go stale (a mouse-exit that never
+    // arrives left the chart "hovered" and the window stuck open).
+    let on_chart = pointer_on_panel_chart(cx, state, &view);
     let in_hist = mouse_in_history_window(state);
-    // The window reported the pointer leaving it: close unless the pointer
-    // went straight back onto a chart (the window then stays put).
-    let left = state.history_left.replace(false);
-    if !on_chart && (left || !in_hist) {
+    if !on_chart && !in_hist {
         close_history_window(cx, state);
         return;
     }
@@ -728,9 +742,8 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
         ..WindowOptions::default()
     };
     let history = state.history.clone();
-    let left = state.history_left.clone();
     let task = gpui_kit::open_window(options, cx, move |_window, cx| {
-        cx.new(|_| HistoryWindow::new(kind, history, left))
+        cx.new(|_| HistoryWindow::new(kind, history))
     });
     let state2 = state.clone();
     cx.spawn(async move |_cx| {
@@ -739,6 +752,37 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
         }
     })
     .detach();
+}
+
+/// Is the pointer on one of the open panel's charts? By position: the
+/// chart rects the panel last painted, in the panel's screen rect. If the
+/// panel's hover state still says "inside" while the pointer is not, the
+/// state is stale and gets cleared (and the readout with it).
+fn pointer_on_panel_chart(cx: &mut App, state: &Rc<AppState>, view: &Entity<Panel>) -> bool {
+    use objc2_app_kit::NSEvent;
+    let hover_says_yes = view.read(cx).pointer_on_chart();
+    // The self-check drives the hover state itself; the real pointer is
+    // wherever the user left it.
+    if HOVER_TEST_ON.load(Ordering::Relaxed) {
+        return hover_says_yes;
+    }
+    let Some((rect_x, rect_y, rect_w, rect_h)) = *state.panel_rect.borrow() else {
+        return hover_says_yes;
+    };
+    let _ = rect_w;
+    let m = NSEvent::mouseLocation();
+    let on_chart = view.read(cx).chart_rects().into_iter().any(|(x, y, w, h)| {
+        let left = rect_x + f64::from(x);
+        let top = rect_y + rect_h - f64::from(y);
+        m.x >= left && m.x <= left + f64::from(w) && m.y >= top - f64::from(h) && m.y <= top
+    });
+    if hover_says_yes && !on_chart {
+        view.update(cx, |p, cx| {
+            p.pointer_left_charts();
+            cx.notify();
+        });
+    }
+    on_chart
 }
 
 /// Panel's (gpui-local x, y, width, display_id) relative to its display.
