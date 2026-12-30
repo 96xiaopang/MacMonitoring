@@ -7,6 +7,7 @@ use std::sync::Arc;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::panel::Palette;
 use crate::settings::{Settings, SettingsStore};
 
 /// Handle back to the app: apply a setting after it changed.
@@ -26,15 +27,26 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.store.get();
-        let (text, dim, title_c, _divider, track, on): (Hsla, Hsla, Hsla, Hsla, Hsla, Hsla) = (
-            rgb(0x1d1d1f).into(), rgb(0x8a8a8e).into(), rgb(0x1e9bf0).into(), rgba(0x00000014).into(),
-            rgb(0xe3e3e8).into(), rgb(0x0a84ff).into(),
-        );
+        let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        let pal = Palette::for_appearance(dark);
+        let (text, dim, title_c, divider, track, on) =
+            (pal.text, pal.dim, pal.title, pal.divider, pal.track, pal.blue);
+        let bg = if dark { rgb(0x1c1c1e) } else { rgb(0xf5f5f7) };
 
+        // Section header with a hairline above, like System Settings.
         let section = |t: &str| {
-            div().pt(px(10.0)).pb(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(title_c).child(t.to_string())
+            div()
+                .mt(px(8.0))
+                .pt(px(10.0))
+                .pb(px(4.0))
+                .border_t_1()
+                .border_color(divider)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(title_c)
+                .child(t.to_string())
         };
 
         // A row: label + optional hint on the left, a toggle on the right.
@@ -111,7 +123,7 @@ impl Render for SettingsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0xf5f5f7))
+            .bg(bg)
             .text_size(px(13.0))
             .text_color(text)
             .p(px(18.0))
@@ -129,7 +141,11 @@ impl Render for SettingsView {
             .child(section("常规"))
             .child(toggle_row("launch_at_login", "开机自动启动", "登录后自动在菜单栏运行", s.launch_at_login, cx))
             .child(match &login_msg {
-                Some(Err(m)) => div().text_size(px(11.0)).text_color(rgb(0xff3b30)).child(m.clone()),
+                Some(Err(m)) => div()
+                    .pb(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xff3b30))
+                    .child(m.clone()),
                 _ => div(),
             })
             .child(interval_row(cx))
@@ -142,8 +158,18 @@ impl Render for SettingsView {
                 div()
                     .text_size(px(11.5))
                     .text_color(dim)
-                    .child("本应用读取的所有数据(CPU / 内存 / 磁盘 / 网络 / 传感器 / 电池 / 进程)均通过系统公开接口获取,不需要「辅助功能」、「完全磁盘访问」等任何额外权限。"),
+                    .line_height(px(17.0))
+                    .child("所有数据(CPU / 内存 / 磁盘 / 网络 / 传感器 / 电池 / 进程)均通过系统公开接口获取,不需要「辅助功能」、「完整磁盘访问」等任何额外权限。"),
             )
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .text_size(px(11.5))
+                    .text_color(dim)
+                    .line_height(px(17.0))
+                    .child("历史数据与设置保存在 ~/Library/Application Support/MacMonitoring/history.db(SQLite)。"),
+            )
+            .child(div().pb(px(8.0)))
     }
 }
 

@@ -263,6 +263,7 @@ pub fn nettop_per_proc() -> HashMap<i32, (u64, u64)> {
 #[derive(Clone, Debug)]
 pub struct PublicIp {
     pub ip: String,
+    #[allow(dead_code)]
     pub country: String,
     /// Two-letter country code, for the flag emoji.
     pub cc: String,

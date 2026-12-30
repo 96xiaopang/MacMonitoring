@@ -410,7 +410,8 @@ impl Default for TimeRange {
 }
 
 impl TimeRange {
-    pub const ALL: [TimeRange; 5] = [TimeRange::Raw, TimeRange::H1, TimeRange::H24, TimeRange::D7, TimeRange::D30];
+    /// Tabs of the history window, in order (the raw series has no tab).
+    pub const TABS: [TimeRange; 4] = [TimeRange::H1, TimeRange::H24, TimeRange::D7, TimeRange::D30];
     pub fn label(self) -> &'static str {
         match self {
             TimeRange::Raw => "实时",

@@ -37,7 +37,7 @@ impl GpuReader {
                 matching,
                 &mut iter,
             );
-            if kr != iokit::KIOReturnSuccess {
+            if kr != iokit::K_IO_RETURN_SUCCESS {
                 return info;
             }
             while let Some(accel) = IoObject::take(iokit::IOIteratorNext(iter)) {
@@ -72,7 +72,7 @@ pub fn dump_performance_statistics() {
         let kr =
             iokit::IOServiceGetMatchingServices(KIO_MAIN_PORT_DEFAULT, matching, &mut iter);
         println!("IOServiceGetMatchingServices kr={kr} iter={iter}");
-        if kr != iokit::KIOReturnSuccess {
+        if kr != iokit::K_IO_RETURN_SUCCESS {
             return;
         }
         let mut n_services = 0;

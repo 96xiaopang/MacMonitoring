@@ -12,7 +12,7 @@ mod settings_ui;
 mod spark;
 mod status_item;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use objc2::define_class;
@@ -21,7 +21,9 @@ use objc2::msg_send;
 use objc2::AnyThread;
 
 use objc2::rc::Retained;
+use objc2_app_kit::NSStatusBarButton;
 use objc2_foundation::NSInteger;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,6 +36,14 @@ use settings::SettingsStore;
 
 const PANEL_W: f64 = 340.0;
 const PANEL_H: f64 = 620.0;
+
+/// Set (Some) when MACMON_HOVER_TEST runs; then it stands in for the pointer
+/// hit test of the history window.
+static HOVER_TEST_IN_HIST: AtomicBool = AtomicBool::new(false);
+static HOVER_TEST_ON: AtomicBool = AtomicBool::new(false);
+fn hover_test_in_hist() -> Option<&'static AtomicBool> {
+    HOVER_TEST_ON.load(Ordering::Relaxed).then_some(&HOVER_TEST_IN_HIST)
+}
 
 struct AppState {
     history: Arc<Mutex<History>>,
@@ -50,6 +60,19 @@ struct AppState {
     settings_win: RefCell<Option<AnyWindowHandle>>,
     /// History window frame in AppKit global coords (x, y-bottom, w, h).
     history_frame: RefCell<Option<(f64, f64, f64, f64)>>,
+    /// Requests from the (modal) context menu, drained by the poll task.
+    menu_requests: RefCell<Vec<MenuRequest>>,
+    /// Set by the history window when the pointer leaves it (the poll closes it).
+    history_left: Rc<Cell<bool>>,
+    /// pid of the frontmost app at the previous poll (0 = unknown).
+    frontmost: Cell<i32>,
+}
+
+#[derive(Clone, Copy)]
+enum MenuRequest {
+    Toggle(ItemKind),
+    Settings,
+    Quit,
 }
 
 fn main() {
@@ -59,6 +82,14 @@ fn main() {
     }
     if std::env::var("MACMON_DUMP_SMC").is_ok() {
         dump_smc();
+        return;
+    }
+    // Self-check of the login-item plumbing (register → status → unregister).
+    if std::env::var("MACMON_LOGIN_TEST").is_ok() {
+        eprintln!("register: {:?}", settings::set_launch_at_login(true));
+        eprintln!("registered? {}", settings::launch_at_login_registered());
+        eprintln!("unregister: {:?}", settings::set_launch_at_login(false));
+        eprintln!("registered? {}", settings::launch_at_login_registered());
         return;
     }
 
@@ -75,6 +106,9 @@ fn main() {
             settings: SettingsStore::new(),
             settings_win: RefCell::new(None),
             history_frame: RefCell::new(None),
+            menu_requests: RefCell::new(Vec::new()),
+            history_left: Rc::new(Cell::new(false)),
+            frontmost: Cell::new(0),
         });
 
         // Long-term history: open the SQLite store and read back buckets.
@@ -82,7 +116,9 @@ fn main() {
             let mut hist = state.history.lock().unwrap();
             hist.open_db();
             if let Some(conn) = hist.db() {
-                let loaded = settings::load(conn);
+                let mut loaded = settings::load(conn);
+                // The login item is the system's truth, not ours.
+                loaded.launch_at_login = settings::launch_at_login_registered();
                 *state.settings.0.lock().unwrap() = loaded;
             }
         }
@@ -111,11 +147,9 @@ fn main() {
             };
             // Right-click → context menu (toggles + settings + quit).
             let state_menu = state.clone();
-            let async_menu = async_app.clone();
             let on_menu: Rc<dyn Fn(ItemKind, f64, f64)> = Rc::new(move |kind, x, y| {
                 let state = state_menu.clone();
-                let app = async_menu.clone();
-                let _ = app.update(move |cx| show_context_menu(cx, &state, kind, x, y));
+                show_context_menu(&state, kind, x, y);
             });
             match StatusItemGroup::install(on_click, on_menu, mtm) {
                 Some(group) => {
@@ -212,6 +246,110 @@ fn main() {
             .detach();
         }
 
+        // Debug: pop up the context menu without a click (MACMON_MENU=x,y in
+        // AppKit screen coords; MACMON_MENU_CANCEL=<secs> auto-closes it) —
+        // lets the menu be exercised without touching the mouse.
+        if let Some((x, y)) = std::env::var("MACMON_MENU").ok().and_then(|v| {
+            let mut it = v.split(',').map(|p| p.trim().parse::<f64>().ok());
+            Some((it.next()??, it.next()??))
+        }) {
+            let state2 = state.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                show_context_menu(&state2, ItemKind::Net, x, y);
+            })
+            .detach();
+        }
+
+        // Self-check of the history window's open/close/reopen logic by
+        // driving the panel's hover state directly (no mouse involved).
+        if std::env::var("MACMON_HOVER_TEST").is_ok() {
+            let state = state.clone();
+            cx.spawn(async move |cx| {
+                let pause = |secs: u64| cx.background_executor().timer(Duration::from_secs(secs));
+                pause(3).await; // the panel (MACMON_OPEN) is up
+                let enter = |cx: &mut App, key: &'static str| {
+                    let view = state.panel.borrow().as_ref().map(|(_, _, v)| v.clone());
+                    if let Some(v) = view {
+                        v.update(cx, |p, _| p.debug_hover(key, 100.0));
+                    }
+                };
+                let leave = |cx: &mut App| {
+                    let view = state.panel.borrow().as_ref().map(|(_, _, v)| v.clone());
+                    if let Some(v) = view {
+                        v.update(cx, |p, _| p.debug_leave());
+                    }
+                };
+                // (handle id, still known to AppKit) of the history window.
+                let hist = |cx: &mut App| -> Option<(AnyWindowHandle, bool)> {
+                    let h = state.history_win.borrow().as_ref().map(|(_, h)| *h)?;
+                    Some((h, cx.windows().contains(&h)))
+                };
+                HOVER_TEST_ON.store(true, Ordering::Relaxed);
+                let id = |r: Option<(AnyWindowHandle, bool)>| r.map(|(h, _)| h);
+                let mut ok = true;
+                let step = |n: usize, what: &str, r: Option<(AnyWindowHandle, bool)>, expect: bool| -> bool {
+                    let got = r.is_some();
+                    eprintln!("HOVER-TEST {n} {what}: {} ({})", if got { "open" } else { "closed" }, if got == expect { "ok" } else { "UNEXPECTED" });
+                    got == expect
+                };
+                // 1. pointer on the chart → opens
+                let _ = cx.update(|cx| enter(cx, "net"));
+                pause(1).await;
+                let first = cx.update(hist);
+                ok &= step(1, "enter", first, true);
+                // 2. pointer leaves the chart and the window → the poll closes it
+                let _ = cx.update(leave);
+                pause(1).await;
+                let second = cx.update(hist);
+                ok &= step(2, "leave", second, false);
+                // 3. enter again → reopens (a new window)
+                let _ = cx.update(|cx| enter(cx, "net"));
+                pause(1).await;
+                let third = cx.update(hist);
+                ok &= step(3, "re-enter", third, true);
+                ok &= id(third) != id(first) && second.is_none();
+                // 4. still on the chart, window reports the pointer left it
+                //    (pointer went straight from the window onto the chart)
+                //    → stays open, same window
+                state.history_left.set(true);
+                pause(1).await;
+                let fourth = cx.update(hist);
+                ok &= step(4, "window mouse-exit while on chart", fourth, true);
+                ok &= id(fourth) == id(third);
+                // 5. pointer leaves both (window reports it) → closes
+                let _ = cx.update(leave);
+                state.history_left.set(true);
+                pause(1).await;
+                let fifth = cx.update(hist);
+                ok &= step(5, "leave via window exit", fifth, false);
+                // 6. the window dies behind the poll's back (the old bug) →
+                //    re-enter must still reopen
+                let _ = cx.update(|cx| enter(cx, "net"));
+                pause(1).await;
+                let sixth = cx.update(hist);
+                ok &= step(6, "enter", sixth, true);
+                if let Some(h) = id(sixth) {
+                    let _ = cx.update(|cx| h.update(cx, |_, w, _| w.remove_window()));
+                }
+                let _ = cx.update(leave);
+                pause(1).await;
+                let _ = cx.update(|cx| enter(cx, "net"));
+                pause(1).await;
+                let seventh = cx.update(hist);
+                ok &= step(7, "after silent death + re-enter", seventh, true);
+                ok &= id(seventh).is_some() && id(seventh) != id(sixth);
+                // 8. close the panel → the history window goes with it
+                let _ = cx.update(|cx| close_panel(cx, &state));
+                pause(1).await;
+                let eighth = cx.update(hist);
+                ok &= step(8, "panel closed", eighth, false);
+                eprintln!("HOVER-TEST VERDICT {}", if ok { "OK" } else { "FAIL" });
+                std::process::exit(if ok { 0 } else { 1 });
+            })
+            .detach();
+        }
+
         // Poll for chart dwell (hover ≥ 0.6 s) and open/close the history
         // window — iStat's "hover a graph to unfold it" behaviour.
         cx.spawn({
@@ -219,7 +357,11 @@ fn main() {
             async move |cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_millis(120)).await;
-                    let _ = cx.update(|cx| poll_history_window(cx, &state));
+                    let _ = cx.update(|cx| {
+                        drain_menu_requests(cx, &state);
+                        poll_frontmost(cx, &state);
+                        poll_history_window(cx, &state);
+                    });
                 }
             }
         })
@@ -232,8 +374,22 @@ fn main() {
     });
 }
 
+/// Run requests queued by the modal context menu (outside gpui's update).
+fn drain_menu_requests(cx: &mut App, state: &Rc<AppState>) {
+    let reqs: Vec<MenuRequest> = std::mem::take(&mut *state.menu_requests.borrow_mut());
+    for r in reqs {
+        match r {
+            MenuRequest::Toggle(kind) => toggle_item_visibility(cx, state, kind),
+            MenuRequest::Settings => open_settings_window(cx, state),
+            MenuRequest::Quit => std::process::exit(0),
+        }
+    }
+}
+
 /// Right-click menu on a status item: per-icon show toggles, settings, quit.
-fn show_context_menu(cx: &mut App, state: &Rc<AppState>, _kind: ItemKind, x: f64, y: f64) {
+/// Runs entirely outside gpui's update: the menu tracks modally, and gpui
+/// timers would otherwise re-enter `App::update` while it does.
+fn show_context_menu(state: &Rc<AppState>, kind: ItemKind, x: f64, y: f64) {
     use objc2::sel;
     use objc2::MainThreadOnly;
     use objc2_app_kit::{NSMenu, NSMenuItem, NSControlStateValueOn};
@@ -254,8 +410,9 @@ fn show_context_menu(cx: &mut App, state: &Rc<AppState>, _kind: ItemKind, x: f64
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
 
-    // Target that routes clicks back into Rust (toggle / settings / quit).
-    let target = MenuTargetObj::new(state.clone(), cx.to_async());
+    // Target that routes clicks back into Rust via the request queue (the
+    // poll task drains it, outside the menu's modal tracking).
+    let target = MenuTargetObj::new(state.clone());
     let empty = NSString::from_str("");
     for (i, (kind, title)) in items.into_iter().enumerate() {
         let item = unsafe {
@@ -294,19 +451,72 @@ fn show_context_menu(cx: &mut App, state: &Rc<AppState>, _kind: ItemKind, x: f64
     unsafe { q_item.setTarget(Some(&*target)) };
     menu.addItem(&q_item);
 
-    // Pop up at the click (window-local coords; NSMenu tracks synchronously).
-    let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), None);
+    // Pop up on the next main-run-loop turn. We're inside the status
+    // button's action; the status-bar action is itself dispatched by
+    // NSApp's run loop (not by a gpui update), but gpui may be inside an
+    // update when the click is processed — deferring one turn makes the
+    // modal tracking happen strictly outside any `App::update`.
+    // Send the menu to the main queue: ObjC objects aren't Send, so move
+    // it as a raw pointer and rebuild it there (main queue == main thread).
+    let menu_ptr = Retained::into_raw(menu);
+    let menu_send = menu_ptr as usize;
+    // Default: screen coordinates (nil view). Debug modes: "view" anchors to
+    // the button, "mouse" pops at the pointer.
+    let mode = std::env::var("MACMON_MENU_MODE").unwrap_or_default();
+    let button = state
+        .items
+        .borrow()
+        .as_ref()
+        .and_then(|g| g.button(kind, mtm));
+    let button_send = button.as_ref().map(|b| Retained::as_ptr(b) as usize);
+    if button_send.is_some() {
+        std::mem::forget(button);
+    }
+    let debug = std::env::var("MACMON_DEBUG").is_ok();
+    let cancel_after = std::env::var("MACMON_MENU_CANCEL")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs);
+    if let Some(d) = cancel_after {
+        // Debug aid: the menu tracks modally, so cancel it from a timer.
+        let ptr = menu_ptr as usize;
+        let _ = dispatch2::DispatchQueue::main().after(
+            dispatch2::DispatchTime::try_from(d).unwrap(),
+            move || {
+                if let Some(m) = unsafe { Retained::retain(ptr as *mut NSMenu) } {
+                    m.cancelTracking();
+                }
+            },
+        );
+    }
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        if let Some(menu) = unsafe { Retained::from_raw(menu_send as *mut NSMenu) } {
+            if debug {
+                eprintln!("popping up context menu at ({x:.0}, {y:.0})");
+            }
+            let ok = if mode == "view" {
+                if let Some(b) = button_send.and_then(|p| unsafe { Retained::from_raw(p as *mut NSStatusBarButton) }) {
+                    menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, 0.0), Some(&b))
+                } else {
+                    false
+                }
+            } else if mode == "mouse" {
+                let m = objc2_app_kit::NSEvent::mouseLocation();
+                menu.popUpMenuPositioningItem_atLocation_inView(None, m, None)
+            } else {
+                menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), None)
+            };
+            if debug {
+                eprintln!("context menu closed (mode={mode} ok={ok})");
+            }
+        }
+    });
     // Leak the target: the menu is released after tracking, the target must
     // outlive it.
     std::mem::forget(target);
 }
 
-/// Target for the context menu's items.
-struct MenuTarget {
-    state: Rc<AppState>,
-    app: gpui::AsyncApp,
-}
-
+// Target for the context menu's items: routes item clicks into the request queue.
 define_class!(
     #[unsafe(super(objc2::runtime::NSObject))]
     #[ivars = MenuTargetIvars]
@@ -315,38 +525,31 @@ define_class!(
     impl MenuTargetObj {
         #[unsafe(method(toggleItem:))]
         fn toggle_item(&self, sender: *mut objc2::runtime::AnyObject) {
-            let s = self.ivars();
             let tag: NSInteger = unsafe { msg_send![sender, tag] };
             let kind = match tag {
                 0 => ItemKind::Net, 1 => ItemKind::Temp, 2 => ItemKind::Cpu,
                 3 => ItemKind::Mem, 4 => ItemKind::Disk, _ => ItemKind::Battery,
             };
-            let st = s.state.clone();
-            let app = s.app.clone();
-            let _ = app.update(move |cx| toggle_item_visibility(cx, &st, kind));
+            self.ivars().state.menu_requests.borrow_mut().push(MenuRequest::Toggle(kind));
         }
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: *mut objc2::runtime::AnyObject) {
-            let s = self.ivars();
-            let st = s.state.clone();
-            let app = s.app.clone();
-            let _ = app.update(move |cx| open_settings_window(cx, &st));
+            self.ivars().state.menu_requests.borrow_mut().push(MenuRequest::Settings);
         }
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: *mut objc2::runtime::AnyObject) {
-            std::process::exit(0);
+            self.ivars().state.menu_requests.borrow_mut().push(MenuRequest::Quit);
         }
     }
 );
 
 struct MenuTargetIvars {
     state: Rc<AppState>,
-    app: gpui::AsyncApp,
 }
 
 impl MenuTargetObj {
-    fn new(state: Rc<AppState>, app: gpui::AsyncApp) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(MenuTargetIvars { state, app });
+    fn new(state: Rc<AppState>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(MenuTargetIvars { state });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -380,10 +583,16 @@ fn open_settings_window(cx: &mut App, state: &Rc<AppState>) {
         let _ = handle.update(cx, |_, window, _| window.activate_window());
         return;
     }
+    // Centred on the main display (clear of the Dock).
+    let (dw, dh) = cx
+        .primary_display()
+        .map(|d| (f64::from(d.bounds().size.width), f64::from(d.bounds().size.height)))
+        .unwrap_or((1440.0, 900.0));
+    let center = (((dw - 460.0) / 2.0).max(0.0), ((dh - 960.0) / 2.0).max(0.0));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(200.0), px(200.0)),
-            size: size(px(460.0), px(640.0)),
+            origin: point(px(center.0 as f32), px(center.1 as f32)),
+            size: size(px(460.0), px(880.0)),
         })),
         titlebar: Some(TitlebarOptions {
             title: Some("MacMonitoring 设置".into()),
@@ -423,15 +632,36 @@ fn persist_settings(state: &Rc<AppState>, s: &settings::Settings) {
     }
 }
 
-/// Close the open panel (and its history window), if any.
-fn close_panel(cx: &mut App, state: &Rc<AppState>) {
+/// Close the history window (if open) and forget its frame.
+fn close_history_window(cx: &mut App, state: &Rc<AppState>) {
     if let Some((_, handle)) = state.history_win.borrow_mut().take() {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
+    *state.history_frame.borrow_mut() = None;
+    state.history_left.set(false);
+}
+
+/// Close the open panel (and its history window), if any.
+fn close_panel(cx: &mut App, state: &Rc<AppState>) {
+    close_history_window(cx, state);
     if let Some((_, handle, _)) = state.panel.borrow_mut().take() {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
     }
     *state.panel_rect.borrow_mut() = None;
+}
+
+/// Another app coming to the front (Cmd-Tab, a click in another window…)
+/// dismisses the dropdown and its history window, as menu bar apps do. Our
+/// own windows never make us frontmost (accessory app, non-activating
+/// panels), except the settings window — dismissing then is right too.
+fn poll_frontmost(cx: &mut App, state: &Rc<AppState>) {
+    use objc2_app_kit::NSWorkspace;
+    let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return };
+    let pid = front.processIdentifier() as i32;
+    let prev = state.frontmost.replace(pid);
+    if prev != 0 && prev != pid && state.panel.borrow().is_some() {
+        close_panel(cx, state);
+    }
 }
 
 /// Open the big history window for the chart the pointer is dwelling on in
@@ -447,10 +677,11 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
     // history window itself (switching apps / clicking elsewhere included).
     let on_chart = view.read(cx).pointer_on_chart();
     let in_hist = mouse_in_history_window(state);
-    if !on_chart && !in_hist {
-        if let Some((_, handle)) = state.history_win.borrow_mut().take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
+    // The window reported the pointer leaving it: close unless the pointer
+    // went straight back onto a chart (the window then stays put).
+    let left = state.history_left.replace(false);
+    if !on_chart && (left || !in_hist) {
+        close_history_window(cx, state);
         return;
     }
     let Some((kind, small_y, _small_h)) = view.read(cx).take_open_request() else {
@@ -458,9 +689,15 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
     };
     // Already open for another chart (or another position): reopen so it
     // follows the chart the pointer moved onto. Same chart + same spot:
-    // keep it.
-    if let Some((open_kind, handle)) = state.history_win.borrow_mut().take() {
-        if open_kind == kind && state.history_frame.borrow().is_some() {
+    // keep it. A handle whose window is gone (closed some other way) is
+    // treated as "not open" — otherwise it would block every reopen.
+    // (Bind the taken handle first: a `RefMut` temporary in an `if let`
+    // scrutinee lives until the block ends, and the "keep" branch below
+    // re-borrows — that double borrow panicked and killed the poll task.)
+    let existing = state.history_win.borrow_mut().take();
+    if let Some((open_kind, handle)) = existing {
+        let alive = handle.update(cx, |_, _, _| ()).is_ok();
+        if alive && open_kind == kind && state.history_frame.borrow().is_some() {
             // Keep it; restore the handle we just took.
             *state.history_win.borrow_mut() = Some((open_kind, handle));
             return;
@@ -498,8 +735,9 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
         ..WindowOptions::default()
     };
     let history = state.history.clone();
+    let left = state.history_left.clone();
     let task = gpui_kit::open_window(options, cx, move |_window, cx| {
-        cx.new(|_| HistoryWindow::new(kind, history))
+        cx.new(|_| HistoryWindow::new(kind, history, left))
     });
     let state2 = state.clone();
     cx.spawn(async move |_cx| {
@@ -514,6 +752,11 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
 /// Is the pointer inside the history window's frame (AppKit coords)?
 fn mouse_in_history_window(state: &Rc<AppState>) -> bool {
     use objc2_app_kit::NSEvent;
+    // MACMON_HOVER_TEST drives the pointer-in-window answer itself (the real
+    // cursor may be anywhere).
+    if let Some(f) = hover_test_in_hist() {
+        return f.load(Ordering::Relaxed);
+    }
     let Some(mtm) = objc2::MainThreadMarker::new() else { return false };
     let open = state.history_win.borrow().as_ref().map(|(_, h)| *h);
     let Some(handle) = open else { return false };

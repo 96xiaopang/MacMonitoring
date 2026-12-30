@@ -1,61 +1,7 @@
-//! Tiny software rasterizer for menu-bar sparklines: a filled area chart
+//! Tiny software rasterizer for menu-bar mini charts (bars, fill bars),
 //! rendered into an RGBA buffer, handed to NSImage. The buffers are tiny
 //! (menu bar height, a few hundred px wide), so a per-pixel span fill is
 //! more than fast enough at the 1–2 s sample cadence.
-
-/// Render a filled area sparkline.
-///
-/// * `values` — the series; the last entry sits at the right edge.
-/// * `color` — (r, g, b, a), 0..1.
-/// * `y_min`/`y_max` — vertical range the series is mapped to.
-pub fn render_area(
-    values: &[f32],
-    width: u32,
-    height: u32,
-    color: [f32; 4],
-    y_min: f32,
-    y_max: f32,
-) -> Vec<u8> {
-    let w = width as usize;
-    let h = height as usize;
-    let mut buf = vec![0u8; w * h * 4];
-    if values.len() < 2 || w < 2 || h < 2 {
-        return buf;
-    }
-    let range = (y_max - y_min).max(1e-6);
-
-    let n = values.len();
-    let xs: Vec<f32> = (0..n)
-        .map(|i| i as f32 / (n - 1) as f32 * (w as f32 - 1.0))
-        .collect();
-    let ys: Vec<f32> = values
-        .iter()
-        .map(|v| {
-            let clamped = v.clamp(y_min, y_max);
-            (y_max - clamped) / range * (h as f32 - 1.0)
-        })
-        .collect();
-
-    for px in 0..w {
-        let curve = curve_y_at(px as f32, &xs, &ys).clamp(0.0, h as f32);
-        let start_row = curve.floor() as usize;
-        for py in start_row..h {
-            let cov = if py == start_row {
-                1.0 - (curve - py as f32)
-            } else {
-                1.0
-            }
-            .clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                break;
-            }
-            // Vertical alpha fade toward the bottom — the iStat look.
-            let fade = 1.0 - (py as f32 / h as f32) * 0.55;
-            blend_px(&mut buf, w, px, py, color, cov * fade);
-        }
-    }
-    buf
-}
 
 /// Render a vertical-bars mini chart (iStat's CPU status icon).
 pub fn render_bars(
@@ -140,25 +86,6 @@ pub fn render_hbar(
     buf
 }
 
-/// Curve y (rows, downward) at fractional column `x`, interpolating segments.
-fn curve_y_at(x: f32, xs: &[f32], ys: &[f32]) -> f32 {
-    if x <= xs[0] {
-        return ys[0];
-    }
-    let last = xs.len() - 1;
-    if x >= xs[last] {
-        return ys[last];
-    }
-    for i in 1..=last {
-        if x < xs[i] {
-            let t = (x - xs[i - 1]) / (xs[i] - xs[i - 1]).max(1e-6);
-            return ys[i - 1] + (ys[i] - ys[i - 1]) * t;
-        }
-    }
-    ys[last]
-}
-
-#[allow(clippy::too_many_arguments)]
 fn blend_px(buf: &mut [u8], w: usize, x: usize, y: usize, color: [f32; 4], cov: f32) {
     let idx = (y * w + x) * 4;
     if idx + 3 >= buf.len() {

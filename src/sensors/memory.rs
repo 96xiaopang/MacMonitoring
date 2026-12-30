@@ -1,5 +1,6 @@
 //! Memory via `host_statistics64` + `sysctl hw.memsize` (iStat Menus' approach).
 
+#![allow(deprecated)] // libc::mach_host_self is deprecated in favour of mach2; it still works
 use libc::{
     host_statistics64, mach_host_self, sysctlbyname, vm_statistics64_data_t,
     HOST_VM_INFO64, HOST_VM_INFO64_COUNT, kern_return_t,

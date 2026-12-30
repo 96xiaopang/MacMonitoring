@@ -19,12 +19,14 @@ pub type io_service_t = io_object_t;
 pub type io_connect_t = io_object_t;
 pub type io_registry_entry_t = io_object_t;
 
+pub const K_IO_RETURN_SUCCESS: IOReturn = 0;
+#[allow(dead_code)]
 pub const KERN_SUCCESS: IOReturn = 0;
-pub const KIOReturnSuccess: IOReturn = 0;
 /// `kIOMainPortDefault` — the mach port placeholder meaning "the host".
 pub const KIO_MAIN_PORT_DEFAULT: mach_port_t = 0;
 
 pub const K_IO_SERVICE_PLANE: &[u8] = b"IOService\0";
+#[allow(dead_code)]
 pub const K_IO_REGISTRY_SEARCH_ANCESTORS: u32 = 32;
 
 #[link(name = "IOKit", kind = "framework")]
@@ -106,6 +108,7 @@ impl CfType {
         self.0
     }
 
+    #[allow(dead_code)]
     pub fn as_number(&self) -> Option<f64> {
         number_of(self.0.cast_const())
     }
@@ -127,10 +130,12 @@ impl Drop for CfType {
 pub struct CfDict(pub CFDictionaryRef);
 
 impl CfDict {
+    #[allow(dead_code)]
     pub fn null() -> Self {
         Self(std::ptr::null_mut())
     }
 
+    #[allow(dead_code)]
     pub fn is_null(&self) -> bool {
         self.0.is_null()
     }
@@ -163,6 +168,7 @@ impl CfDict {
         Some(is_true)
     }
 
+    #[allow(dead_code)]
     pub fn string(&self, key: &str) -> Option<String> {
         cf_string_of(self.get(key)?)
     }
@@ -211,7 +217,7 @@ pub fn create_properties(entry: io_registry_entry_t) -> Option<CfType> {
     let mut dict: CFDictionaryRef = std::ptr::null_mut();
     let kr =
         unsafe { IORegistryEntryCreateCFProperties(entry, &mut dict, kCFAllocatorDefault, 0) };
-    (kr == KIOReturnSuccess && !dict.is_null())
+    (kr == K_IO_RETURN_SUCCESS && !dict.is_null())
         .then(|| CfType(dict as *mut c_void))
 }
 

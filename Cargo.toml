@@ -23,6 +23,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSRange",
     "NSValue",
     "NSAutoreleasePool",
+    "NSError",
     "NSObject",
     "NSString",
     "NSProcessInfo",
@@ -53,8 +54,10 @@ objc2-app-kit = { version = "0.3", features = [
     "NSStatusItem",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 rusqlite = { version = "0.44.0", default-features = false, features = ["column_decltype"] }
+dispatch2 = "0.3"
 
 [profile.release]
 opt-level = 2

@@ -8,8 +8,8 @@
 //! from the same code location collide (e.g. a "GPU" title painting "CPU").
 
 use std::collections::HashSet;
+use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::component::Icon;
@@ -66,24 +66,24 @@ fn icon_svg(kind: PanelKind) -> &'static str {
 // ---------- palette ----------
 
 #[derive(Clone, Copy)]
-struct Palette {
-    surface: Hsla,
-    text: Hsla,
-    dim: Hsla,
-    title: Hsla,
-    blue: Hsla,
-    red: Hsla,
-    purple: Hsla,
-    green: Hsla,
-    divider: Hsla,
-    track: Hsla,
-    chart_bg: Hsla,
-    grid: Hsla,
-    tab_active: Hsla,
-    tab_hover: Hsla,
-    icon_on: Hsla,
+pub(crate) struct Palette {
+    pub(crate) surface: Hsla,
+    pub(crate) text: Hsla,
+    pub(crate) dim: Hsla,
+    pub(crate) title: Hsla,
+    pub(crate) blue: Hsla,
+    pub(crate) red: Hsla,
+    pub(crate) purple: Hsla,
+    pub(crate) green: Hsla,
+    pub(crate) divider: Hsla,
+    pub(crate) track: Hsla,
+    pub(crate) chart_bg: Hsla,
+    pub(crate) grid: Hsla,
+    pub(crate) tab_active: Hsla,
+    pub(crate) tab_hover: Hsla,
+    pub(crate) icon_on: Hsla,
     /// Opaque-ish background for the chart hover readout.
-    tip: Hsla,
+    pub(crate) tip: Hsla,
 }
 
 fn rgba(hex: u32) -> Hsla {
@@ -95,7 +95,7 @@ fn rgb(hex: u32) -> Hsla {
 }
 
 impl Palette {
-    fn for_appearance(dark: bool) -> Self {
+    pub(crate) fn for_appearance(dark: bool) -> Self {
         if dark {
             Self {
                 surface: rgba(0x1f1f22e6),
@@ -988,8 +988,10 @@ pub struct HistoryWindow {
     history: Arc<Mutex<History>>,
     range: TimeRange,
     hover: HoverCell,
-    /// Window-local y where the plot area starts (padding + header + gap).
-    pub plot_top: f32,
+    /// Set when the pointer leaves the window; the poll task closes it (the
+    /// window must not remove itself, or the app keeps a dead handle and
+    /// never reopens it).
+    pub left: Rc<Cell<bool>>,
 }
 
 /// Chrome above the plot in the history window: padding + header + gap.
@@ -997,13 +999,13 @@ pub struct HistoryWindow {
 pub const HISTORY_PLOT_TOP: f32 = 10.0 + 23.0 + 6.0;
 
 impl HistoryWindow {
-    pub fn new(kind: ChartKind, history: Arc<Mutex<History>>) -> Self {
+    pub fn new(kind: ChartKind, history: Arc<Mutex<History>>, left: Rc<Cell<bool>>) -> Self {
         Self {
             kind,
             history,
             range: TimeRange::H1,
             hover: Rc::new(std::cell::RefCell::new(ChartHover { key: "big".into(), ..Default::default() })),
-            plot_top: HISTORY_PLOT_TOP,
+            left,
         }
     }
 }
@@ -1069,10 +1071,9 @@ impl Render for HistoryWindow {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(tab("1 小时", TimeRange::H1, self.range == TimeRange::H1, cx))
-                            .child(tab("24 小时", TimeRange::H24, self.range == TimeRange::H24, cx))
-                            .child(tab("7 天", TimeRange::D7, self.range == TimeRange::D7, cx))
-                            .child(tab("30 天", TimeRange::D30, self.range == TimeRange::D30, cx)),
+                            .children(TimeRange::TABS.into_iter().map(|r| {
+                                tab(r.label(), r, self.range == r, cx)
+                            })),
                     ),
             )
             // Y axis + chart.
@@ -1105,9 +1106,11 @@ impl Render for HistoryWindow {
                     .text_color(pal.dim)
                     .children(x_labels.into_iter().map(|l| div().child(l))),
             )
-            .on_mouse_exit(cx.listener(|_this, _ev, window, _cx| {
-                // iStat closes the big graph when the pointer leaves it.
-                window.remove_window();
+            .on_mouse_exit(cx.listener(|this, _ev, _window, _cx| {
+                // iStat closes the big graph when the pointer leaves it; the
+                // poll task does the actual close so the app state stays sane.
+                this.left.set(true);
+                _cx.notify();
             }))
     }
 }
@@ -1149,6 +1152,21 @@ impl Panel {
     /// True while the pointer is still over some chart in this panel.
     pub fn pointer_on_chart(&self) -> bool {
         self.hover.borrow().inside
+    }
+
+    /// Debug (MACMON_HOVER_TEST): pretend the pointer entered chart `key` at
+    /// window-local x, exactly as the chart's mouse-move handler would.
+    pub fn debug_hover(&self, key: &str, x: f32) {
+        let mut st = self.hover.borrow_mut();
+        st.key = key.to_string();
+        st.x = x;
+        st.inside = true;
+        st.want_open = Some(key.to_string());
+    }
+
+    /// Debug (MACMON_HOVER_TEST): pretend the pointer left the charts.
+    pub fn debug_leave(&self) {
+        self.hover.borrow_mut().inside = false;
     }
 }
 

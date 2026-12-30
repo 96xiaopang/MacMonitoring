@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use super::iokit::{
     self, IoObject, KIO_MAIN_PORT_DEFAULT, IOConnectCallStructMethod, IOServiceClose,
-    IOServiceGetMatchingServices, IOServiceMatching, IOServiceOpen, KIOReturnSuccess,
+    IOServiceGetMatchingServices, IOServiceMatching, IOServiceOpen, K_IO_RETURN_SUCCESS,
     mach_task_self,
 };
 
@@ -173,7 +173,7 @@ impl SmcConnection {
             }
             let mut iter: iokit::io_iterator_t = 0;
             if IOServiceGetMatchingServices(KIO_MAIN_PORT_DEFAULT, matching, &mut iter)
-                != KIOReturnSuccess
+                != K_IO_RETURN_SUCCESS
             {
                 return None;
             }
@@ -191,7 +191,7 @@ impl SmcConnection {
             let service = endpoint?;
             let mut connect: iokit::io_connect_t = 0;
             let kr = IOServiceOpen(service.raw(), mach_task_self(), 0, &mut connect);
-            if kr != KIOReturnSuccess {
+            if kr != K_IO_RETURN_SUCCESS {
                 if debug_enabled() {
                     eprintln!("IOServiceOpen(AppleSMCKeysEndpoint) kr={kr:#x}");
                 }
@@ -218,7 +218,7 @@ impl SmcConnection {
                 &mut out_size,
             )
         };
-        if kr != KIOReturnSuccess {
+        if kr != K_IO_RETURN_SUCCESS {
             if debug_enabled() {
                 eprintln!("SMC cmd data8={} kr={kr:#x}", input.data8);
             }
@@ -325,7 +325,8 @@ pub fn shared() -> Option<std::sync::Arc<SmcConnection>> {
     guard.clone()
 }
 
-/// All readable keys with float-decodable values.
+/// All readable keys with float-decodable values (MACMON_DUMP_SMC).
+#[allow(dead_code)]
 pub fn scan_sensor_keys(conn: &SmcConnection) -> Vec<SmcValue> {
     let Some(count) = conn.key_count() else {
         return Vec::new();

@@ -19,6 +19,7 @@ pub struct DiskRates {
 #[derive(Clone, Debug)]
 pub struct Volume {
     pub mount: String,
+    #[allow(dead_code)]
     pub name: String,
     pub capacity: u64,
     pub free: u64,
@@ -69,7 +70,7 @@ fn whole_disk_bytes() -> (u64, u64) {
         }
         let mut iter: iokit::io_iterator_t = 0;
         if iokit::IOServiceGetMatchingServices(KIO_MAIN_PORT_DEFAULT, matching, &mut iter)
-            != iokit::KIOReturnSuccess
+            != iokit::K_IO_RETURN_SUCCESS
         {
             return (0, 0);
         }

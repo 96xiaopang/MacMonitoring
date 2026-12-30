@@ -68,7 +68,21 @@ define_class!(
                 let ctrl = ev.modifierFlags().intersects(NSEventModifierFlags::Control);
                 let right = ev.r#type() == NSEventType::RightMouseUp || ctrl;
                 if right {
-                    let (x, y) = (ev.locationInWindow().x, ev.locationInWindow().y);
+                    // Screen coordinates (AppKit, origin bottom-left): the menu
+                    // is popped up with no view, so its location is screen-based.
+                    // The item window's bottom-left corner, so the menu opens
+                    // flush under the icon with matching left edges.
+                    let p = ev.locationInWindow();
+                    let (x, y) = match ev.window(mtm) {
+                        Some(w) => {
+                            let f = w.frame();
+                            (f.origin.x, f.origin.y)
+                        }
+                        None => (p.x, p.y),
+                    };
+                    if std::env::var("MACMON_DEBUG").is_ok() {
+                        eprintln!("context menu request at screen ({x:.0}, {y:.0})");
+                    }
                     (self.ivars().on_menu)(self.ivars().kind, x, y);
                     return;
                 }
@@ -113,6 +127,15 @@ pub struct StatusItemGroup {
 }
 
 impl StatusItemGroup {
+    /// The status bar button of one item (its window-local origin is the
+    /// button's bottom-left).
+    pub fn button(&self, kind: ItemKind, mtm: MainThreadMarker) -> Option<Retained<NSStatusBarButton>> {
+        self.items
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .and_then(|(_, item)| item.button(mtm))
+    }
+
     /// Create one status item per metric; `on_click(kind)` runs per click.
     pub fn install(
         on_click: ClickHandler,

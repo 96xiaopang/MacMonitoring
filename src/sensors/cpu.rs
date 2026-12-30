@@ -1,6 +1,7 @@
 //! CPU utilization via `host_processor_info` — the same tick-delta approach
 //! iStat Menus uses (confirmed by its imports).
 
+#![allow(deprecated)] // libc::mach_host_self is deprecated in favour of mach2; it still works
 use std::mem;
 
 use libc::{

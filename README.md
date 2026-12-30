@@ -16,8 +16,12 @@ iStat Menus 风格的 macOS 菜单栏系统监控,Rust + [gpui-kit](https://gith
 ## 运行
 
 ```bash
-cargo run --release
+cargo run --release                 # 直接跑二进制
+scripts/build_app.sh                # 打包成 target/MacMonitoring.app(ad-hoc 签名,LSUIElement)
+scripts/build_app.sh --install      # …并复制到 /Applications
 ```
+
+开机自启通过 `SMAppService` 注册登录项(macOS 13+);裸二进制与 .app 均可,推荐用 .app。
 
 ## 面板
 
@@ -38,13 +42,23 @@ cargo run --release
 图表为 canvas 自绘的平滑曲线(Argus 式),**鼠标悬停可查看历史**:光标处有竖线和各曲线上的
 圆点,旁边浮出读数框,显示该时刻(「N 秒前」)各系列的数值。
 
-**历史回看(iStat 式)**:鼠标在面板里的任意图表上停留约 0.6 秒,会在面板旁弹出一个独立的
-大图窗口(900×560):带 Y 轴刻度、X 轴时间轴、右上角「1 小时 / 24 小时 / 7 天 / 30 天」
-切换;在大图里移动鼠标可查看每个时刻的数值;鼠标移出大窗口自动关闭。面板内的小图始终
-是实时数据。数据按 iStat Menus 同样的方式持久化到 SQLite
-(`~/Library/Application Support/MacMonitoring/history.db`):每分钟聚合一行,
-再降采样为 10 分钟(24 小时图)和 1 小时(7 天/30 天图)两档,跨重启可回看,
+**历史回看(iStat 式)**:鼠标一移到面板里的**任意图表**上,面板旁立刻弹出一个独立的大图
+窗口(560×330,图表区与小图上下对齐):带 Y 轴刻度、X 轴时间轴、「1 小时 / 24 小时 / 7 天 / 30 天」
+切换;在大图里移动鼠标可查看每个时刻的数值;鼠标从大图移到小图上它保持不动,移到别处或切换
+到其他应用则关闭,再回到图表上会重新打开。面板内的小图始终是实时数据。数据按 iStat Menus
+同样的方式持久化到 SQLite(`~/Library/Application Support/MacMonitoring/history.db`):
+每分钟聚合一行,再降采样为 10 分钟(24 小时图)和 1 小时(7 天/30 天图)两档,跨重启可回看,
 超过 31 天自动清理。
+
+## 右键菜单与设置
+
+在任意图标上**右键**(或 Ctrl 点击)弹出菜单:六个图标的显示开关(带勾选态)、「设置…」、「退出」。
+菜单用原生 `NSMenu` 实现,必须推迟到下一个 run-loop turn、在 gpui 的 `App::update` 之外弹出
+(它是模态跟踪,期间 gpui 定时器会重入 update);菜单项点击也不直接改状态,而是排队由轮询任务执行。
+
+「设置…」打开设置窗口:同样的图标开关、开机自启(`SMAppService`,状态以系统为准)、采样间隔
+(1/2/3/5 秒)、网络速率单位(字节 KB/s 或比特 Kb/s)、显示公网 IP、点击面板外部自动收起,以及权限说明
+(不需要任何额外权限)。所有设置与历史数据存在**同一个 SQLite 文件**的 `config` 表里,不再有 JSON。
 
 面板位置:按图标所在显示器定位,贴在其正下方;图标被 Bartender 收起时,面板挂在菜单栏下方、
 鼠标所在位置。
@@ -79,6 +93,15 @@ cargo run --release
   `有符号大端 / 2^frac` 解析。
 
 其它踩过的坑:
+
+- `if let Some(x) = cell.borrow_mut().take() { … *cell.borrow_mut() = … }` 会 **双重借用 panic**:
+  `if let` 条件里的 `RefMut` 临时值活到整个块结束;先把 `take()` 的结果绑定到变量再匹配;
+- 状态栏 `NSStatusItem` 按钮的 `sendActionOn:` 里直接 `popUpMenuPositioningItem:` 会在 gpui
+  update 内触发模态跟踪 → `RefCell already borrowed`。要 `dispatch2::DispatchQueue::main().exec_async`
+  推迟一轮(`dispatch_get_main_queue` 是 C 宏,自己声明 extern 会链接失败),ObjC 对象以裸指针跨闭包传递;
+- `popUpMenuPositioningItem:atLocation:inView:` 传 `view = nil` 时 location 是 **AppKit 屏幕坐标**
+  (原点在主屏左下),传窗口内坐标会弹到别处或直接返回 NO;
+- `class!(SMAppService)` 在没链接 ServiceManagement.framework 时会 panic,`#[link(name = "ServiceManagement", kind = "framework")]`;
 
 - `sysctl("vm.loadavg")` 的 `struct loadavg` 是 **5 个 int + long fscale**(不是 3+int),
   少一个字段直接 ENOMEM;
@@ -116,6 +139,9 @@ MACMON_DUMP_SMC=1 cargo run        # 扫描 SMC 温度/风扇/功率键并解码
 MACMON_DEBUG=1 cargo run           # SMC/系统调用失败时打印错误码 + 面板关闭原因
 MACMON_OPEN=net cargo run          # 启动 2 秒后自动打开指定面板(cpu/mem/disk/net/sensors/battery)
 MACMON_FORCE_MOUSE=1 cargo run     # 面板定位强制使用鼠标位置(调试 Bartender 场景)
+MACMON_MENU=x,y cargo run          # 启动 2 秒后在 AppKit 屏幕坐标处弹出右键菜单(MACMON_MENU_CANCEL=秒数 自动收起)
+MACMON_LOGIN_TEST=1 cargo run      # 注册→查询→注销 开机自启,打印结果后退出
+MACMON_HOVER_TEST=1 MACMON_OPEN=net cargo run   # 大图窗口开/关/重开 8 步自检,打印 VERDICT 后退出
 ```
 
 ## 已知限制
@@ -125,17 +151,20 @@ MACMON_FORCE_MOUSE=1 cargo run     # 面板定位强制使用鼠标位置(调试
   macOS 会隐藏部分图标,同样可在 Bartender 中管理。
 - 温度/功率键名因芯片而异,分类规则在 `src/sensors/mod.rs` 的 `classify`,
   可按机型扩展;未知 T 键归入 OTHER 组照常显示。
-- 面板中的历史曲线为应用运行期间的数据(约 8 分钟窗口)。
+- 面板中的小图为应用运行期间的实时数据(约 8 分钟窗口),更久的历史看悬停弹出的大图窗口。
+- 用 Ice / Bartender 等菜单栏管理器时,新图标默认会进隐藏区;在管理器里把需要的图标设为常驻即可。
 
 ## 代码结构
 
 ```
 src/
-├── main.rs            # gpui 应用引导、采样循环、面板开关与定位
-├── status_item.rs     # 多 NSStatusItem(handler 绘制的模板图 / 文本图标)+ 点击转发 + 面板锚点计算
-├── spark.rs           # 纯 Rust RGBA 光栅化(面积图/柱状图/填充条)
-├── panel.rs           # 六个 GPUI 面板(CPU/内存/磁盘/网络/传感器/电池)+ 自绘图表
-├── history.rs         # 固定容量历史序列
+├── main.rs            # gpui 应用引导、采样循环、面板/大图窗口/设置窗口的开关与定位、右键菜单
+├── status_item.rs     # 多 NSStatusItem(handler 绘制的模板图 / 文本图标)+ 左右键转发 + 面板锚点计算
+├── spark.rs           # 纯 Rust RGBA 光栅化(柱状图/填充条)
+├── panel.rs           # 六个 GPUI 面板(CPU/内存/磁盘/网络/传感器/电池)+ 自绘图表 + 大图历史窗口
+├── history.rs         # 实时序列 + SQLite 持久化(1 分钟 / 10 分钟 / 1 小时三档聚合)
+├── settings.rs        # 设置模型、config 表读写、SMAppService 登录项
+├── settings_ui.rs     # 设置窗口
 └── sensors/
     ├── mod.rs         # 统一采样器 + SMC 键分类
     ├── cpu.rs         # 利用率/loadavg/uptime
