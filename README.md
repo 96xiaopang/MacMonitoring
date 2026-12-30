@@ -1,0 +1,153 @@
+# MacMonitoring
+
+iStat Menus 风格的 macOS 菜单栏系统监控,Rust + [gpui-kit](https://github.com/longbridge/gpui-kit) 实现。
+
+**每个监控项一个独立菜单栏图标**,点击弹出各自专属的 GPUI 面板:
+
+| 菜单栏图标 | 展示 | 点击面板 |
+|-----------|------|----------|
+| ↑1.04 MB/s ↓82 KB/s | 双行上下行速率(字节单位,与 iStat 一致;粗体等宽数字 + 双向箭头) | 网络面板:活动接口+IP、吞吐曲线、峰值、每个接口的实时上下行速率 |
+| 93° | 最热核心温度 | 传感器面板:风扇/每核 CPU/GPU/内存/SSD 温度明细 + mini bar |
+| ▮▮▮▮ 柱状图 | CPU 利用率柱状图 | CPU 面板:负载曲线、每核柱状、进程 CPU 排行、Load Average、Uptime |
+| ▬ 填充条 | 内存压力 | 内存面板:Pressure、彩色分块(Wired/Active/Compressed/Free)、Swap、Pages、进程内存排行 |
+| ▬ 填充条 | 系统盘占用 | 磁盘面板:容量条、R/W 曲线、进程磁盘排行 |
+| ⚡87% | 电量/充电状态 | 传感器面板 |
+
+## 运行
+
+```bash
+cargo run --release
+```
+
+## 面板
+
+每个图标弹出的面板都按 iStat Menus 的风格绘制:一块毛玻璃表面,分组之间用细线分隔,
+居中的蓝色小标题,紧凑的「标签 / 数值 / 迷你条」行,图表用 canvas 自绘,
+底部的图标标签栏可在 CPU / 内存 / 磁盘 / 网络 / 传感器 / 电池之间切换。
+界面为中文,**点击面板外部任意位置自动收起**(NSEvent 全局监听,只收其他进程的
+鼠标按下事件,所以点面板内部或自己的菜单栏图标不会误收)。
+
+- **CPU**:用户(蓝)/系统(红)堆叠曲线、每核柱状图、进程 CPU 排行、芯片名 + 内存/GPU 占用条、
+  Load Average 曲线、Uptime
+- **内存**:Pressure 条、App/Wired/Compressed/Cache、彩色堆叠条 + 图例、进程内存排行、Swap、Page In/Out
+- **磁盘**:系统盘容量条、R/W 曲线、进程磁盘 I/O 排行、各卷容量
+- **网络**:公网 IP + 国旗(ip-api.com,10 分钟刷新)、活动接口 + IPv4/IPv6、上行(红,向上)/下行(蓝,向下)镜像曲线 + 峰值、接口列表(每行右侧显示该接口的实时 ↑TX ↓RX,有流量的接口高亮)、进程网速排行(↑发送 ↓接收,来自 nettop 差值)
+- **传感器**:风扇 / CPU(平均 + 最热 4 个,可「Show all」)/ GPU / 内存 / 其它,整机与 CPU 功率
+- **电池**:电量与状态、电量曲线、健康度、循环次数、电压/电流/功率/温度
+
+图表为 canvas 自绘的平滑曲线(Argus 式),**鼠标悬停可查看历史**:光标处有竖线和各曲线上的
+圆点,旁边浮出读数框,显示该时刻(「N 秒前」)各系列的数值。
+
+**历史回看(iStat 式展开)**:鼠标悬停到任意图表上,该图块会展开成大图,顶部出现
+「实时 / 1 小时 / 24 小时 / 7 天 / 30 天」切换、底部出现时间轴;移动鼠标可查看该时刻
+的数值,移开后恢复实时小图。数据按 iStat Menus 同样的方式持久化到 SQLite
+(`~/Library/Application Support/MacMonitoring/history.db`):每分钟聚合一行,
+再降采样为 10 分钟(24 小时图)和 1 小时(7 天/30 天图)两档,跨重启可回看,
+超过 31 天自动清理。
+
+面板位置:按图标所在显示器定位,贴在其正下方;图标被 Bartender 收起时,面板挂在菜单栏下方、
+鼠标所在位置。
+
+## 实现原理
+
+实现方式对照了 iStat Menus(逆向其 arm64 二进制确认了各传感器使用的系统接口):
+
+| 监控项 | 系统 API |
+|--------|----------|
+| CPU | `host_processor_info` tick 差值(User/System/Idle 三态 + 每核) |
+| GPU | IOKit `IOAccelerator` → `PerformanceStatistics["Device Utilization %"]` |
+| 内存 | `host_statistics64`(App/Wired/Active/Compressed/Cache/Swap/PageIns) |
+| 网络 | `getifaddrs`(速率 + 每接口 IPv4/IPv6 地址) |
+| 磁盘 | IOKit `IOMedia` `Statistics`(whole disk 差值)+ `statfs` 容量 |
+| 电池 | IORegistry `AppleSmartBattery`(电量/循环/健康度/V/A/W/剩余时间) |
+| 温度/风扇/功率 | SMC `AppleSMCKeysEndpoint` user client,键按 `Te*/Tp*/TCdd/Tg*/TDdd/TM*/TS*` 分类 |
+| 进程 | `libproc`(`proc_listallpids` + `proc_pid_rusage` 差值 → CPU%/内存/磁盘 IO);每进程网速用 `nettop` 差值(rusage 无网络计数) |
+| 系统 | `getloadavg`/`kern.boottime`(Load Average/Uptime) |
+
+### SMC 协议说明(踩坑记录)
+
+现代 macOS 的 SMC user client 已迁移到 **`AppleSMCKeysEndpoint`** 子服务:
+
+- 打开方式:遍历 `IOServiceMatching("AppleSMC")`,对 `IORegistryEntryGetName` 等于
+  `AppleSMCKeysEndpoint` 的条目 `IOServiceOpen`;
+- 请求结构体是 80 字节的 `SMCParamStruct`
+  (`key, vers, plimit, key_info, result, status, data8, data32, data[32]`),
+  `data8` 是命令码:`9`=读 key 元数据、`5`=读值(需带上 key_info)、`8`=按下标取键名;
+- 键总数通过 `#KEY` 元键读取;`result==132` 表示键不存在;
+- 值类型解码:`flt `=f32,`ui8/ui16/ui32`=大端整数,`sp78/fpe2` 等定点数按
+  `有符号大端 / 2^frac` 解析。
+
+其它踩过的坑:
+
+- `sysctl("vm.loadavg")` 的 `struct loadavg` 是 **5 个 int + long fscale**(不是 3+int),
+  少一个字段直接 ENOMEM;
+- `proc_pidpath` 缓冲区必须是 **1024**(`PROC_PIDPATHINFO_MAXSIZE`),512 返回 ENOMEM,
+  且需显式 `#[link(name = "proc")]`,走 libSystem 解析会拿到永远失败的实现;
+- `vm.loadavg`/`kern.boottime` 用 raw MIB `sysctl` 更稳;
+- IORegistry 返回的 CFDictionary 不支持值查找(hash 回调异常),用枚举匹配;
+- gpui 窗口原点 = 窗口**顶边**、相对**目标显示器**左上原点、y 向下;多显示器时必须传
+  `display_id`(取 `NSScreen.deviceDescription()["NSScreenNumber"]`),`Display::bounds()` 的原点恒为 (0,0)
+  不能用来判断显示器位置;
+- gpui 会按元素 id 复用文本状态,id 相同、长度相同的两段文本会串台(如 "CPU"/"GPU"),
+  循环生成的行必须带唯一 `.id()`;
+- Apple Silicon 的 `CurrentCapacity`/`MaxCapacity` 是百分比,真实容量在 `AppleRawMaxCapacity`。
+
+### 菜单栏图标的渲染(踩坑记录)
+
+所有图形类图标(网络双行速率、CPU 柱状图、内存/磁盘填充条)都用
+`NSImage imageWithSize:flipped:drawingHandler:` 创建,即 **由 drawing handler 在显示时绘制**,
+并设为 `template`(随菜单栏深浅自动变色):
+
+- **为什么不用位图 rep**:用 `NSBitmapImageRep`(2x 像素)+ 手动 `setSize` 的图片,首帧正常,
+  但状态栏在**第一次点击/重排之后会按 rep 的像素尺寸(而非声明的点尺寸)重新测量**,
+  等比缩到按钮高度——图标就"缩成一半"。handler 图片的 rep 是 `NSCustomImageRep`,
+  没有像素尺寸可被误测,声明多大就画多大,且在 1x/2x 屏上各自按需栅格化,都清晰。
+- **为什么不用多行 attributed title**:`NSStatusBarButton` 的 cell 是单行布局,双行文字会被裁掉半行。
+- 每次刷新同时 `item.length = 图片宽 + 6`,并 `imageScaling = ScaleNone`,避免被挤压。
+- 直接依赖的 `block2` 版本必须与 `objc2-app-kit 0.3` 依赖的一致(**0.6**);
+  用 0.5 会因依赖图里有两个 `block2` 而报 `IntoBlock` 不满足的编译错误。
+
+## 调试开关
+
+```bash
+MACMON_DUMP_GPU=1 cargo run        # 打印 IOAccelerator PerformanceStatistics 全部键
+MACMON_DUMP_SMC=1 cargo run        # 扫描 SMC 温度/风扇/功率键并解码 + 进程采样自检
+MACMON_DEBUG=1 cargo run           # SMC/系统调用失败时打印错误码 + 面板关闭原因
+MACMON_OPEN=net cargo run          # 启动 2 秒后自动打开指定面板(cpu/mem/disk/net/sensors/battery)
+MACMON_FORCE_MOUSE=1 cargo run     # 面板定位强制使用鼠标位置(调试 Bartender 场景)
+```
+
+## 已知限制
+
+- **Bartender 等图标管理器**会把新状态项收进隐藏区;从 Bartender 里拖出常驻后,
+  面板会精确锚定在图标下方(应用每 2s 刷新一次图标位置)。菜单栏放不下时
+  macOS 会隐藏部分图标,同样可在 Bartender 中管理。
+- 温度/功率键名因芯片而异,分类规则在 `src/sensors/mod.rs` 的 `classify`,
+  可按机型扩展;未知 T 键归入 OTHER 组照常显示。
+- 面板中的历史曲线为应用运行期间的数据(约 8 分钟窗口)。
+
+## 代码结构
+
+```
+src/
+├── main.rs            # gpui 应用引导、采样循环、面板开关与定位
+├── status_item.rs     # 多 NSStatusItem(handler 绘制的模板图 / 文本图标)+ 点击转发 + 面板锚点计算
+├── spark.rs           # 纯 Rust RGBA 光栅化(面积图/柱状图/填充条)
+├── panel.rs           # 六个 GPUI 面板(CPU/内存/磁盘/网络/传感器/电池)+ 自绘图表
+├── history.rs         # 固定容量历史序列
+└── sensors/
+    ├── mod.rs         # 统一采样器 + SMC 键分类
+    ├── cpu.rs         # 利用率/loadavg/uptime
+    ├── memory.rs      # 内存/pages/swap
+    ├── network.rs     # 速率/接口地址
+    ├── gpu.rs         # IOAccelerator
+    ├── disk.rs        # IOMedia/statfs
+    ├── battery.rs     # AppleSmartBattery
+    ├── processes.rs   # libproc 进程排行
+    ├── smc.rs         # AppleSMCKeysEndpoint 协议实现
+    └── iokit.rs       # IOKit/CF 最小 FFI
+```
+
+## License
+
+MIT

@@ -1,0 +1,58 @@
+[package]
+name = "mac_monitoring"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "MacMonitoring"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "1.2.0"
+libc = "0.2"
+core-foundation-sys = "0.8"
+futures = "0.3"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
+objc2-foundation = { version = "0.3", features = [
+    "NSAttributedString",
+    "NSData",
+    "NSDictionary",
+    "NSGeometry",
+    "NSRange",
+    "NSValue",
+    "NSObject",
+    "NSString",
+    "NSProcessInfo",
+    "NSThread",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSAppearance",
+    "block2",
+    "NSBezierPath",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSImage",
+    "NSImageRep",
+    "NSParagraphStyle",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWindow",
+] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["column_decltype"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"

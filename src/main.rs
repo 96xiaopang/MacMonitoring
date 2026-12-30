@@ -1,0 +1,403 @@
+//! MacMonitoring — an iStat Menus style menu-bar monitor.
+//!
+//! One NSStatusItem per metric (rates / temperature / CPU bars / memory /
+//! disk / battery), each opening its own GPUI panel. Sensor reading mirrors
+//! what iStat Menus does internally (see src/sensors/).
+
+mod history;
+mod panel;
+mod sensors;
+mod spark;
+mod status_item;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui_kit::*;
+
+use history::History;
+use panel::{ChartKind, HistoryWindow, Panel, PanelKind};
+use status_item::{ItemKind, StatusItemGroup};
+
+const PANEL_W: f64 = 340.0;
+const PANEL_H: f64 = 620.0;
+
+struct AppState {
+    history: Arc<Mutex<History>>,
+    items: RefCell<Option<StatusItemGroup>>,
+    panel: RefCell<Option<(PanelKind, AnyWindowHandle, Entity<Panel>)>>,
+    /// Open panel's frame in AppKit global coords (x, y-bottom, w, h), for
+    /// the click-outside-to-dismiss hit test.
+    panel_rect: RefCell<Option<(f64, f64, f64, f64)>>,
+    /// The iStat-style big history window, opened by dwelling on a chart.
+    history_win: RefCell<Option<(ChartKind, AnyWindowHandle)>>,
+}
+
+fn main() {
+    if std::env::var("MACMON_DUMP_GPU").is_ok() {
+        sensors::gpu::dump_performance_statistics();
+        return;
+    }
+    if std::env::var("MACMON_DUMP_SMC").is_ok() {
+        dump_smc();
+        return;
+    }
+
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    app.run(|cx| {
+        gpui_kit::init(cx);
+
+        let state = Rc::new(AppState {
+            history: Arc::new(Mutex::new(History::default())),
+            items: RefCell::new(None),
+            panel: RefCell::new(None),
+            panel_rect: RefCell::new(None),
+            history_win: RefCell::new(None),
+        });
+
+        // Long-term history: open the SQLite store and read back buckets.
+        state.history.lock().unwrap().open_db();
+
+        // One status item per metric; clicks carry which metric was hit.
+        let async_app = cx.to_async();
+        {
+            let state_for_click = state.clone();
+            let async_app_click = async_app.clone();
+            let on_click: Rc<dyn Fn(ItemKind)> = Rc::new(move |kind| {
+                let panel_kind = match kind {
+                    ItemKind::Net => PanelKind::Network,
+                    ItemKind::Temp => PanelKind::Sensors,
+                    ItemKind::Battery => PanelKind::Battery,
+                    ItemKind::Cpu => PanelKind::Cpu,
+                    ItemKind::Mem => PanelKind::Memory,
+                    ItemKind::Disk => PanelKind::Disk,
+                };
+                let app = async_app_click.clone();
+                let state = state_for_click.clone();
+                let _ = app.update(move |cx| toggle_panel(cx, &state, panel_kind));
+            });
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                eprintln!("must run on the main thread");
+                std::process::exit(1);
+            };
+            match StatusItemGroup::install(on_click, mtm) {
+                Some(group) => *state.items.borrow_mut() = Some(group),
+                None => {
+                    eprintln!("failed to create status items");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        // Public IP lookup at startup, then every 10 minutes.
+        cx.spawn(async move |cx| {
+            loop {
+                let ip = cx
+                    .background_executor()
+                    .spawn(async { sensors::network::fetch_public_ip() })
+                    .await;
+                if let Some(p) = ip {
+                    let cell = panel::public_ip_cell();
+                    *cell.lock().unwrap() = Some(p);
+                }
+                cx.background_executor().timer(Duration::from_secs(600)).await;
+            }
+        })
+        .detach();
+
+        // Sampling loop: main-thread executor, every 2 s.
+        cx.spawn({
+            let state = state.clone();
+            async move |cx| {
+                let mut sampler = sensors::Sampler::new();
+                loop {
+                    // nettop spawns a process; run it off the main thread.
+                    let per_net = cx
+                        .background_executor()
+                        .spawn(async { sensors::network::nettop_per_proc() })
+                        .await;
+                    let per_net_len = per_net.len();
+                    let sample = sampler.sample(per_net);
+                    if std::env::var("MACMON_DEBUG").is_ok() {
+                        eprintln!(
+                            "tick: net_pids={} ifaces={} net=(rx {:.1} KB/s, tx {:.1} KB/s)",
+                            per_net_len,
+                            sample.ifaces.len(),
+                            sample.net.rx / 1e3,
+                            sample.net.tx / 1e3
+                        );
+                    }
+                    {
+                        let mut hist = state.history.lock().unwrap();
+                        hist.push(&sample);
+                        if let Some(items) = state.items.borrow_mut().as_mut() {
+                            items.update(&hist);
+                        }
+                    }
+                    // Refresh the open panel once per tick.
+                    if let Some((_, handle, _)) = state.panel.borrow().as_ref() {
+                        let handle = *handle;
+                        let _ = cx.update(move |cx| {
+                            let _ = handle.update(cx, |_, window, _| window.refresh());
+                        });
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_secs(2))
+                        .await;
+                }
+            }
+        })
+        .detach();
+
+        // Debug: open a panel without a click (MACMON_OPEN=cpu|mem|disk|net|sensors|battery).
+        if let Ok(k) = std::env::var("MACMON_OPEN") {
+            let kind = match k.as_str() {
+                "cpu" => PanelKind::Cpu,
+                "mem" | "memory" => PanelKind::Memory,
+                "disk" => PanelKind::Disk,
+                "net" | "network" => PanelKind::Network,
+                "sensors" => PanelKind::Sensors,
+                "battery" => PanelKind::Battery,
+                _ => PanelKind::Network,
+            };
+            let state2 = state.clone();
+            let app2 = async_app.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = app2.update(move |cx| toggle_panel(cx, &state2, kind));
+            })
+            .detach();
+        }
+
+        // Poll for chart dwell (hover ≥ 0.6 s) and open/close the history
+        // window — iStat's "hover a graph to unfold it" behaviour.
+        cx.spawn({
+            let state = state.clone();
+            async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(120)).await;
+                    let _ = cx.update(|cx| poll_history_window(cx, &state));
+                }
+            }
+        })
+        .detach();
+
+        // A click anywhere outside the panel dismisses it. Global monitors
+        // only see events for *other* processes, so clicks inside the panel
+        // (or on our own status items) never double-fire.
+        install_dismiss_monitor(state.clone(), async_app.clone());
+    });
+}
+
+/// Close the open panel (and its history window), if any.
+fn close_panel(cx: &mut App, state: &Rc<AppState>) {
+    if let Some((_, handle)) = state.history_win.borrow_mut().take() {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+    if let Some((_, handle, _)) = state.panel.borrow_mut().take() {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+    *state.panel_rect.borrow_mut() = None;
+}
+
+/// Open the big history window for the chart the pointer is dwelling on in
+/// the open panel, placed beside the panel (left of it, like iStat).
+fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
+    // Which chart is being dwelt on?
+    let (panel_kind, view) = {
+        let open = state.panel.borrow().as_ref().map(|(k, _, v)| (*k, v.clone()));
+        let Some(open) = open else { return };
+        open
+    };
+    let kind = view.read(cx).dwelling_chart();
+    let Some(kind) = kind else { return };
+    view.update(cx, |p, _| p.mark_opened());
+    if state.history_win.borrow().is_some() {
+        return;
+    }
+    let Some(anchor) = panel_anchor_for(state, panel_kind) else { return };
+    let (hw, hh) = (900.0f64, 560.0f64);
+    let x = if anchor.0 >= hw + 24.0 { anchor.0 - hw - 8.0 } else { anchor.0 + anchor.2 + 8.0 };
+    let y = anchor.1;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(x as f32), px(y as f32)),
+            size: size(px(hw as f32), px(hh as f32)),
+        })),
+        display_id: Some(DisplayId::new(anchor.3)),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        window_background: WindowBackgroundAppearance::Blurred,
+        is_movable: false,
+        is_resizable: false,
+        ..WindowOptions::default()
+    };
+    let history = state.history.clone();
+    let task = gpui_kit::open_window(options, cx, move |_window, cx| {
+        cx.new(|_| HistoryWindow::new(kind, history))
+    });
+    let state2 = state.clone();
+    cx.spawn(async move |_cx| {
+        if let Ok((handle, _view)) = task.await {
+            *state2.history_win.borrow_mut() = Some((kind, handle));
+        }
+    })
+    .detach();
+}
+
+/// Panel's (gpui-local x, y, width, display_id) relative to its display.
+fn panel_anchor_for(state: &Rc<AppState>, kind: PanelKind) -> Option<(f64, f64, f64, u64)> {
+    // Reuse the status-item anchor: the panel was placed under it.
+    let item_kind = match kind {
+        PanelKind::Network => ItemKind::Net,
+        PanelKind::Sensors => ItemKind::Temp,
+        PanelKind::Cpu => ItemKind::Cpu,
+        PanelKind::Memory => ItemKind::Mem,
+        PanelKind::Disk => ItemKind::Disk,
+        PanelKind::Battery => ItemKind::Battery,
+    };
+    let mut borrow = state.items.borrow_mut();
+    let anchor = borrow.as_mut().and_then(|items| items.panel_anchor(item_kind))?;
+    let panel_w = PANEL_W.min(anchor.screen_w - 16.0);
+    let gx = (anchor.local_x - panel_w / 2.0).clamp(8.0, (anchor.screen_w - panel_w - 8.0).max(8.0));
+    Some((gx, 8.0, panel_w, anchor.display_id))
+}
+
+/// Watch mouse-downs system-wide; if one lands outside the open panel, close it.
+fn install_dismiss_monitor(state: Rc<AppState>, app: gpui::AsyncApp) {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSEvent, NSEventMask};
+    use std::ptr::NonNull;
+
+    let handler = RcBlock::new(move |_event: NonNull<NSEvent>| {
+        let Some((x, y, w, h)) = *state.panel_rect.borrow() else {
+            return;
+        };
+        let m = NSEvent::mouseLocation();
+        let inside = m.x >= x && m.x <= x + w && m.y >= y && m.y <= y + h;
+        if !inside {
+            let st = state.clone();
+            let _ = app.update(move |cx| close_panel(cx, &st));
+        }
+    });
+    let mask =
+        NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+    // The observer token stays valid for the app's lifetime.
+    // Safe: the handler block carries its own safety contract via types.
+    let observer = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &handler);
+    std::mem::forget(observer);
+}
+
+/// Toggle (or switch) the panel for a metric.
+fn toggle_panel(cx: &mut App, state: &Rc<AppState>, kind: PanelKind) {
+    // Close if a panel is open; a click on the same item just toggles it off.
+    let open_kind = state.panel.borrow().as_ref().map(|(k, _, _)| *k);
+    if let Some(open_kind) = open_kind {
+        close_panel(cx, state);
+        if open_kind == kind {
+            return;
+        }
+    }
+
+    let item_kind = match kind {
+        PanelKind::Network => ItemKind::Net,
+        PanelKind::Sensors => ItemKind::Temp,
+        PanelKind::Cpu => ItemKind::Cpu,
+        PanelKind::Memory => ItemKind::Mem,
+        PanelKind::Disk => ItemKind::Disk,
+        PanelKind::Battery => ItemKind::Battery,
+    };
+    let anchor = {
+        let mut borrow = state.items.borrow_mut();
+        borrow.as_mut().and_then(|items| items.panel_anchor(item_kind))
+    };
+    let Some(anchor) = anchor else {
+        return;
+    };
+    let gap = 6.0;
+
+    // gpui window origins are top-left, y-down, relative to the display they
+    // open on, which is the display the status item lives on.
+    let panel_w = PANEL_W.min(anchor.screen_w - 16.0);
+    let panel_h = PANEL_H.min(anchor.screen_h - 16.0);
+    let gpui_x = (anchor.local_x - panel_w / 2.0).clamp(8.0, (anchor.screen_w - panel_w - 8.0).max(8.0));
+    let gpui_y = (anchor.local_y + gap).clamp(8.0, (anchor.screen_h - panel_h - 8.0).max(8.0));
+
+    // The same rect in AppKit global coords (y-up) for the dismiss hit test.
+    let rect_x = anchor.origin_x + gpui_x;
+    let rect_y = anchor.top_y - gpui_y - panel_h;
+    *state.panel_rect.borrow_mut() = Some((rect_x, rect_y, panel_w, panel_h));
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(gpui_x as f32), px(gpui_y as f32)),
+            size: size(px(panel_w as f32), px(panel_h as f32)),
+        })),
+        display_id: Some(DisplayId::new(anchor.display_id)),
+        titlebar: None,
+        focus: false,
+        show: true,
+        kind: WindowKind::PopUp,
+        window_background: WindowBackgroundAppearance::Blurred,
+        is_movable: false,
+        is_resizable: false,
+        ..WindowOptions::default()
+    };
+
+    let history = state.history.clone();
+    let task = gpui_kit::open_window(options, cx, move |_window, cx| {
+        cx.new(|_| Panel::new(kind, history))
+    });
+
+    let state2 = state.clone();
+    cx.spawn(async move |_cx| {
+        if let Ok((handle, view)) = task.await {
+            *state2.panel.borrow_mut() = Some((kind, handle, view));
+        }
+    })
+    .detach();
+}
+
+/// Debug: dump SMC temperature/power/fan keys.
+fn dump_smc() {
+    println!("loadavg = {:?}", sensors::cpu::loadavg());
+    println!("uptime = {}", sensors::cpu::uptime_secs());
+    let mut procs = sensors::processes::ProcReader::new();
+    let list = procs.sample(1.0);
+    for p in list.iter().take(5) {
+        println!("proc {} cpu {:.1}% mem {}", p.name, p.cpu, p.mem_bytes / 1024 / 1024);
+    }
+    println!("total procs: {}", list.len());
+    println!("SMCParamStruct size = {}", sensors::smc::PARAM_STRUCT_SIZE);
+    let Some(conn) = sensors::smc::shared() else {
+        println!("no AppleSMC KeysEndpoint connection");
+        return;
+    };
+    let Some(count) = conn.key_count() else {
+        println!("key_count failed");
+        return;
+    };
+    println!("SMC key count: {count}");
+    let mut shown = 0;
+    for i in 0..count.min(4096) {
+        let Some(info) = conn.key_at(i) else { continue };
+        let key: String = info.key.iter().map(|&b| b as char).collect();
+        let ty: String = info.data_type.iter().map(|&b| b as char).collect();
+        let interesting = key.starts_with('T')
+            || key.starts_with("F0")
+            || key.starts_with('P');
+        if interesting {
+            if let Some(v) = conn.read_key(info.key).and_then(|v| v.as_f64()) {
+                println!("  {key} ({ty}) = {v:.2}");
+                shown += 1;
+                if shown > 120 {
+                    break;
+                }
+            }
+        }
+    }
+}
