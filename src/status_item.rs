@@ -18,8 +18,9 @@ use objc2::runtime::{AnyObject, Bool};
 use objc2::sel;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBezierPath, NSBitmapImageRep,
-    NSCellImagePosition, NSColor, NSEvent, NSFont, NSImage, NSImageScaling, NSLineCapStyle,
-    NSLineJoinStyle, NSStatusBar, NSStatusBarButton, NSStatusItem, NSScreen,
+    NSCellImagePosition, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSFont, NSImage, NSImageScaling,
+    NSLineCapStyle, NSLineJoinStyle, NSStatusBar, NSStatusBarButton, NSStatusItem, NSScreen,
     NSVariableStatusItemLength,
 };
 use objc2_foundation::{
@@ -30,6 +31,9 @@ use objc2_foundation::{
 use crate::history::History;
 
 type ClickHandler = Rc<dyn Fn(ItemKind)>;
+/// Right-click on an item: open the context menu at the current mouse
+/// position (handled in main.rs, which owns the settings and menu).
+pub type ContextMenuHandler = Rc<dyn Fn(ItemKind, f64, f64)>;
 
 /// Which metric a status item (and its panel) represents.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -45,6 +49,7 @@ pub enum ItemKind {
 struct ClickTargetIvars {
     kind: ItemKind,
     on_click: ClickHandler,
+    on_menu: ContextMenuHandler,
 }
 
 define_class!(
@@ -54,7 +59,20 @@ define_class!(
 
     impl ClickTarget {
         #[unsafe(method(togglePanel:))]
-        fn toggle_panel(&self, _sender: *mut AnyObject) {
+        fn toggle_or_menu(&self, _sender: *mut AnyObject) {
+            // One action for both buttons: right-click (or ctrl-click) opens
+            // the context menu, left-click toggles the panel.
+            let mtm = MainThreadMarker::new().expect("main thread");
+            let ev = NSApplication::sharedApplication(mtm).currentEvent();
+            if let Some(ev) = ev {
+                let ctrl = ev.modifierFlags().intersects(NSEventModifierFlags::Control);
+                let right = ev.r#type() == NSEventType::RightMouseUp || ctrl;
+                if right {
+                    let (x, y) = (ev.locationInWindow().x, ev.locationInWindow().y);
+                    (self.ivars().on_menu)(self.ivars().kind, x, y);
+                    return;
+                }
+            }
             (self.ivars().on_click)(self.ivars().kind);
         }
     }
@@ -67,14 +85,21 @@ impl ClickTarget {
     }
 }
 
-fn attach_click(button: &NSStatusBarButton, kind: ItemKind, on_click: &ClickHandler) {
+fn attach_click(
+    button: &NSStatusBarButton,
+    kind: ItemKind,
+    on_click: &ClickHandler,
+    on_menu: &ContextMenuHandler,
+) {
     let target = ClickTarget::new(ClickTargetIvars {
         kind,
         on_click: on_click.clone(),
+        on_menu: on_menu.clone(),
     });
     unsafe {
         button.setAction(Some(sel!(togglePanel:)));
         button.setTarget(Some(&target));
+        button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
     }
     // Leak: the target must outlive the button (we never remove it).
     std::mem::forget(target);
@@ -89,7 +114,11 @@ pub struct StatusItemGroup {
 
 impl StatusItemGroup {
     /// Create one status item per metric; `on_click(kind)` runs per click.
-    pub fn install(on_click: ClickHandler, mtm: MainThreadMarker) -> Option<Self> {
+    pub fn install(
+        on_click: ClickHandler,
+        on_menu: ContextMenuHandler,
+        mtm: MainThreadMarker,
+    ) -> Option<Self> {
         {
             // Menu-bar app: no Dock icon, no main window.
             let app = NSApplication::sharedApplication(mtm);
@@ -113,7 +142,7 @@ impl StatusItemGroup {
                 // Never let the cell scale an image; images are drawn by a
                 // handler at the size we declare (see `render_net`).
                 button.setImageScaling(NSImageScaling::ScaleNone);
-                attach_click(&button, kind, &on_click);
+                attach_click(&button, kind, &on_click, &on_menu);
                 button.setToolTip(Some(&NSString::from_str(match kind {
                     ItemKind::Net => "网络",
                     ItemKind::Temp => "传感器",
@@ -130,6 +159,23 @@ impl StatusItemGroup {
                 anchors: HashMap::new(),
                 scale: 2.0,
             })
+        }
+    }
+
+    /// Show or hide one item (hidden = zero length; the item stays alive so
+    /// toggling back is instant and Bartender keeps its position).
+    pub fn set_visible(&mut self, kind: ItemKind, on: bool) {
+        for (k, item) in &self.items {
+            if *k == kind {
+                item.setLength(if on { NSVariableStatusItemLength } else { 0.0 });
+            }
+        }
+    }
+
+    /// Apply the persisted visibility settings (call right after install).
+    pub fn apply_visibility(&mut self, s: &crate::settings::Settings) {
+        for (k, item) in &self.items {
+            item.setLength(if s.shown(*k) { NSVariableStatusItemLength } else { 0.0 });
         }
     }
 

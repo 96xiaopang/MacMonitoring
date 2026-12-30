@@ -7,11 +7,21 @@
 mod history;
 mod panel;
 mod sensors;
+mod settings;
+mod settings_ui;
 mod spark;
 mod status_item;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+
+use objc2::define_class;
+use objc2::DefinedClass;
+use objc2::msg_send;
+use objc2::AnyThread;
+
+use objc2::rc::Retained;
+use objc2_foundation::NSInteger;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +30,7 @@ use gpui_kit::*;
 use history::History;
 use panel::{ChartKind, HistoryWindow, Panel, PanelKind};
 use status_item::{ItemKind, StatusItemGroup};
+use settings::SettingsStore;
 
 const PANEL_W: f64 = 340.0;
 const PANEL_H: f64 = 620.0;
@@ -33,6 +44,12 @@ struct AppState {
     panel_rect: RefCell<Option<(f64, f64, f64, f64)>>,
     /// The iStat-style big history window, opened by dwelling on a chart.
     history_win: RefCell<Option<(ChartKind, AnyWindowHandle)>>,
+    /// Persisted settings (icon toggles, general).
+    settings: SettingsStore,
+    /// Open settings window, if any.
+    settings_win: RefCell<Option<AnyWindowHandle>>,
+    /// History window frame in AppKit global coords (x, y-bottom, w, h).
+    history_frame: RefCell<Option<(f64, f64, f64, f64)>>,
 }
 
 fn main() {
@@ -55,10 +72,20 @@ fn main() {
             panel: RefCell::new(None),
             panel_rect: RefCell::new(None),
             history_win: RefCell::new(None),
+            settings: SettingsStore::new(),
+            settings_win: RefCell::new(None),
+            history_frame: RefCell::new(None),
         });
 
         // Long-term history: open the SQLite store and read back buckets.
-        state.history.lock().unwrap().open_db();
+        {
+            let mut hist = state.history.lock().unwrap();
+            hist.open_db();
+            if let Some(conn) = hist.db() {
+                let loaded = settings::load(conn);
+                *state.settings.0.lock().unwrap() = loaded;
+            }
+        }
 
         // One status item per metric; clicks carry which metric was hit.
         let async_app = cx.to_async();
@@ -82,8 +109,22 @@ fn main() {
                 eprintln!("must run on the main thread");
                 std::process::exit(1);
             };
-            match StatusItemGroup::install(on_click, mtm) {
-                Some(group) => *state.items.borrow_mut() = Some(group),
+            // Right-click → context menu (toggles + settings + quit).
+            let state_menu = state.clone();
+            let async_menu = async_app.clone();
+            let on_menu: Rc<dyn Fn(ItemKind, f64, f64)> = Rc::new(move |kind, x, y| {
+                let state = state_menu.clone();
+                let app = async_menu.clone();
+                let _ = app.update(move |cx| show_context_menu(cx, &state, kind, x, y));
+            });
+            match StatusItemGroup::install(on_click, on_menu, mtm) {
+                Some(group) => {
+                    *state.items.borrow_mut() = Some(group);
+                    let s = state.settings.get();
+                    if let Some(items) = state.items.borrow_mut().as_mut() {
+                        items.apply_visibility(&s);
+                    }
+                }
                 None => {
                     eprintln!("failed to create status items");
                     std::process::exit(1);
@@ -191,6 +232,197 @@ fn main() {
     });
 }
 
+/// Right-click menu on a status item: per-icon show toggles, settings, quit.
+fn show_context_menu(cx: &mut App, state: &Rc<AppState>, _kind: ItemKind, x: f64, y: f64) {
+    use objc2::sel;
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{NSMenu, NSMenuItem, NSControlStateValueOn};
+    use objc2_foundation::{NSAutoreleasePool, NSPoint, NSString};
+
+    let _pool = unsafe { NSAutoreleasePool::new() };
+    let mtm = objc2::MainThreadMarker::new().expect("main thread");
+    let settings = state.settings.get();
+    let items = [
+        (ItemKind::Net, "网络"),
+        (ItemKind::Temp, "传感器"),
+        (ItemKind::Cpu, "CPU"),
+        (ItemKind::Mem, "内存"),
+        (ItemKind::Disk, "磁盘"),
+        (ItemKind::Battery, "电池"),
+    ];
+
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+
+    // Target that routes clicks back into Rust (toggle / settings / quit).
+    let target = MenuTargetObj::new(state.clone(), cx.to_async());
+    let empty = NSString::from_str("");
+    for (i, (kind, title)) in items.into_iter().enumerate() {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(sel!(toggleItem:)),
+                &empty,
+            )
+        };
+        unsafe { item.setTarget(Some(&*target)) };
+        item.setTag(i as NSInteger);
+        item.setState(if settings.shown(kind) { NSControlStateValueOn } else { 0 });
+        menu.addItem(&item);
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let s_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("设置…"),
+            Some(sel!(openSettings:)),
+            &empty,
+        )
+    };
+    unsafe { s_item.setTarget(Some(&*target)) };
+    menu.addItem(&s_item);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let q_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("退出 MacMonitoring"),
+            Some(sel!(quit:)),
+            &NSString::from_str("q"),
+        )
+    };
+    unsafe { q_item.setTarget(Some(&*target)) };
+    menu.addItem(&q_item);
+
+    // Pop up at the click (window-local coords; NSMenu tracks synchronously).
+    let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), None);
+    // Leak the target: the menu is released after tracking, the target must
+    // outlive it.
+    std::mem::forget(target);
+}
+
+/// Target for the context menu's items.
+struct MenuTarget {
+    state: Rc<AppState>,
+    app: gpui::AsyncApp,
+}
+
+define_class!(
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[ivars = MenuTargetIvars]
+    struct MenuTargetObj;
+
+    impl MenuTargetObj {
+        #[unsafe(method(toggleItem:))]
+        fn toggle_item(&self, sender: *mut objc2::runtime::AnyObject) {
+            let s = self.ivars();
+            let tag: NSInteger = unsafe { msg_send![sender, tag] };
+            let kind = match tag {
+                0 => ItemKind::Net, 1 => ItemKind::Temp, 2 => ItemKind::Cpu,
+                3 => ItemKind::Mem, 4 => ItemKind::Disk, _ => ItemKind::Battery,
+            };
+            let st = s.state.clone();
+            let app = s.app.clone();
+            let _ = app.update(move |cx| toggle_item_visibility(cx, &st, kind));
+        }
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: *mut objc2::runtime::AnyObject) {
+            let s = self.ivars();
+            let st = s.state.clone();
+            let app = s.app.clone();
+            let _ = app.update(move |cx| open_settings_window(cx, &st));
+        }
+        #[unsafe(method(quit:))]
+        fn quit(&self, _sender: *mut objc2::runtime::AnyObject) {
+            std::process::exit(0);
+        }
+    }
+);
+
+struct MenuTargetIvars {
+    state: Rc<AppState>,
+    app: gpui::AsyncApp,
+}
+
+impl MenuTargetObj {
+    fn new(state: Rc<AppState>, app: gpui::AsyncApp) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(MenuTargetIvars { state, app });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Toggle one status item's visibility (menu + settings share this).
+fn toggle_item_visibility(cx: &mut App, state: &Rc<AppState>, kind: ItemKind) {
+    let new_val = !state.settings.get().shown(kind);
+    let s = state.settings.update(|s| s.set_shown(kind, new_val));
+    persist_settings(state, &s);
+    if let Some(items) = state.items.borrow_mut().as_mut() {
+        items.set_visible(kind, new_val);
+    }
+    let _ = cx;
+}
+
+/// Apply a settings change: persist it and update what's live right now.
+fn apply_settings(cx: &mut App, state: &Rc<AppState>, s: &settings::Settings) {
+    persist_settings(state, s);
+    if let Some(items) = state.items.borrow_mut().as_mut() {
+        items.apply_visibility(s);
+    }
+    // Dismiss monitor follows the toggle: install/remove on each change is
+    // cheap (one global monitor).
+    let _ = cx;
+}
+
+/// Open (or focus) the settings window.
+fn open_settings_window(cx: &mut App, state: &Rc<AppState>) {
+    if let Some(handle) = state.settings_win.borrow().as_ref() {
+        let handle = *handle;
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        return;
+    }
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(200.0), px(200.0)),
+            size: size(px(460.0), px(640.0)),
+        })),
+        titlebar: Some(TitlebarOptions {
+            title: Some("MacMonitoring 设置".into()),
+            appears_transparent: false,
+            traffic_light_position: None,
+        }),
+        focus: true,
+        show: true,
+        kind: WindowKind::Normal,
+        window_background: WindowBackgroundAppearance::Opaque,
+        is_movable: true,
+        is_resizable: false,
+        ..WindowOptions::default()
+    };
+    let store = state.settings.clone();
+    let state2 = state.clone();
+    let apply: settings_ui::ApplyFn = std::sync::Arc::new(move |s: &settings::Settings, cx: &mut App| {
+        apply_settings(cx, &state2, s);
+    });
+    let task = gpui_kit::open_window(options, cx, move |_window, cx| {
+        cx.new(|_| settings_ui::SettingsView::new(store, apply))
+    });
+    let state3 = state.clone();
+    cx.spawn(async move |_cx| {
+        if let Ok((handle, _view)) = task.await {
+            *state3.settings_win.borrow_mut() = Some(handle);
+        }
+    })
+    .detach();
+}
+
+/// Write settings back to the SQLite `config` table.
+fn persist_settings(state: &Rc<AppState>, s: &settings::Settings) {
+    let hist = state.history.lock().unwrap();
+    if let Some(conn) = hist.db() {
+        settings::save(conn, s);
+    }
+}
+
 /// Close the open panel (and its history window), if any.
 fn close_panel(cx: &mut App, state: &Rc<AppState>) {
     if let Some((_, handle)) = state.history_win.borrow_mut().take() {
@@ -211,23 +443,45 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
         let Some(open) = open else { return };
         open
     };
-    let dwelling = view.read(cx).dwelling_chart();
-    let Some((kind, small_y, _small_h)) = dwelling else { return };
-    view.update(cx, |p, _| p.mark_opened());
-    if state.history_win.borrow().is_some() {
+    // Close when the pointer is neither on a panel chart nor inside the
+    // history window itself (switching apps / clicking elsewhere included).
+    let on_chart = view.read(cx).pointer_on_chart();
+    let in_hist = mouse_in_history_window(state);
+    if !on_chart && !in_hist {
+        if let Some((_, handle)) = state.history_win.borrow_mut().take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
         return;
     }
-    let Some((panel_x, panel_y, panel_w, display_id, screen_h)) = panel_anchor_for(state, panel_kind)
+    let Some((kind, small_y, _small_h)) = view.read(cx).take_open_request() else {
+        return;
+    };
+    // Already open for another chart (or another position): reopen so it
+    // follows the chart the pointer moved onto. Same chart + same spot:
+    // keep it.
+    if let Some((open_kind, handle)) = state.history_win.borrow_mut().take() {
+        if open_kind == kind && state.history_frame.borrow().is_some() {
+            // Keep it; restore the handle we just took.
+            *state.history_win.borrow_mut() = Some((open_kind, handle));
+            return;
+        }
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        *state.history_frame.borrow_mut() = None;
+    }
+    let Some((panel_x, panel_y, panel_w, display_id, screen_h, origin_x, top_y)) =
+        panel_anchor_for(state, panel_kind)
     else {
         return;
     };
     // iStat's big graph is about this size — compact, beside the panel.
     let (hw, hh) = (560.0f64, 330.0f64);
-    let x = if panel_x >= hw + 24.0 { panel_x - hw - 8.0 } else { panel_x + panel_w + 8.0 };
+    let x = if panel_x >= hw + 24.0 { panel_x - hw } else { panel_x + panel_w };
     // Align the big plot's top with the small chart's top, keeping the whole
     // window on screen.
     let want_y = panel_y + f64::from(small_y) - f64::from(panel::HISTORY_PLOT_TOP);
     let y = want_y.clamp(6.0, (screen_h - hh - 6.0).max(6.0));
+    // AppKit global frame for the pointer hit test (display origin + local).
+    *state.history_frame.borrow_mut() = Some((origin_x + x, top_y - y - hh, hw, hh));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(x as f32), px(y as f32)),
@@ -257,8 +511,29 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
 }
 
 /// Panel's (gpui-local x, y, width, display_id) relative to its display.
-/// Panel's (gpui x, y, width, display_id, screen_h) on its display.
-fn panel_anchor_for(state: &Rc<AppState>, kind: PanelKind) -> Option<(f64, f64, f64, u64, f64)> {
+/// Is the pointer inside the history window's frame (AppKit coords)?
+fn mouse_in_history_window(state: &Rc<AppState>) -> bool {
+    use objc2_app_kit::NSEvent;
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return false };
+    let open = state.history_win.borrow().as_ref().map(|(_, h)| *h);
+    let Some(handle) = open else { return false };
+    // The window handle's bounds aren't directly readable here; use the
+    // last opened frame we stored.
+    let frame = match state.history_frame.borrow().as_ref() {
+        Some(f) => *f,
+        None => return false,
+    };
+    let _ = (mtm, handle);
+    let m = NSEvent::mouseLocation();
+    let (x, y, w, h) = frame;
+    m.x >= x && m.x <= x + w && m.y >= y && m.y <= y + h
+}
+
+/// Panel's (gpui x, y, width, display_id, screen_h, display origin x, top y).
+fn panel_anchor_for(
+    state: &Rc<AppState>,
+    kind: PanelKind,
+) -> Option<(f64, f64, f64, u64, f64, f64, f64)> {
     // Reuse the status-item anchor: the panel was placed under it.
     let item_kind = match kind {
         PanelKind::Network => ItemKind::Net,
@@ -273,7 +548,7 @@ fn panel_anchor_for(state: &Rc<AppState>, kind: PanelKind) -> Option<(f64, f64, 
     let panel_w = PANEL_W.min(anchor.screen_w - 16.0);
     let gx = (anchor.local_x - panel_w / 2.0).clamp(8.0, (anchor.screen_w - panel_w - 8.0).max(8.0));
     let gy = (anchor.local_y + 6.0).clamp(8.0, (anchor.screen_h - PANEL_H - 8.0).max(8.0));
-    Some((gx, gy, panel_w, anchor.display_id, anchor.screen_h))
+    Some((gx, gy, panel_w, anchor.display_id, anchor.screen_h, anchor.origin_x, anchor.top_y))
 }
 
 /// Watch mouse-downs system-wide; if one lands outside the open panel, close it.

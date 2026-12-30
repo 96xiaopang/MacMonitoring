@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::component::Icon;
@@ -477,8 +477,9 @@ pub struct ChartHover {
     /// x within the chart, in pixels.
     pub x: f32,
     pub inside: bool,
-    /// When the pointer entered the chart under it (dwell → history window).
-    pub entered: Option<Instant>,
+    /// Chart key the pointer just entered — main.rs opens its history window
+    /// on the next tick and clears this (immediate, no dwell).
+    pub want_open: Option<String>,
     /// Last painted bounds of every chart in the panel (all charts repaint
     /// each frame, so a single field would end up holding whichever chart
     /// painted last).
@@ -771,7 +772,7 @@ fn chart(
         tip
     });
 
-    let mut wrapper = div()
+    let wrapper = div()
         .id(SharedString::from(key))
         .relative()
         .w_full()
@@ -794,7 +795,7 @@ fn chart(
                 }
                 let changed = st.inside != inside || inside;
                 if inside && !st.inside {
-                    st.entered = Some(Instant::now());
+                    st.want_open = Some(key.to_string());
                 }
                 st.inside = inside;
                 drop(st);
@@ -991,8 +992,9 @@ pub struct HistoryWindow {
     pub plot_top: f32,
 }
 
-/// Fixed chrome above the plot in the history window (must match `render`).
-pub const HISTORY_PLOT_TOP: f32 = 10.0 + 22.0 + 6.0;
+/// Chrome above the plot in the history window: padding + header + gap.
+/// Keep in sync with `HistoryWindow::render`.
+pub const HISTORY_PLOT_TOP: f32 = 10.0 + 23.0 + 6.0;
 
 impl HistoryWindow {
     pub fn new(kind: ChartKind, history: Arc<Mutex<History>>) -> Self {
@@ -1133,24 +1135,20 @@ impl Panel {
     /// The chart the pointer has dwelt on long enough to open its history
     /// window, if any. `mark_opened` stops it from re-opening until the
     /// pointer leaves and re-enters.
-    /// The chart the pointer has dwelt on, with the small chart's window-
-    /// local top y and height — the history window aligns its plot to it.
-    pub fn dwelling_chart(&self) -> Option<(ChartKind, f32, f32)> {
-        let st = self.hover.borrow();
-        if !st.inside {
-            return None;
-        }
-        let long = st.entered.is_some_and(|t| t.elapsed() > Duration::from_millis(600));
-        if !long {
-            return None;
-        }
-        let kind = ChartKind::from_key(&st.key)?;
-        let b = st.bounds.get(&st.key)?;
+    /// Take the pending "pointer entered chart X" request, with the small
+    /// chart's window-local top y and height (the history window aligns its
+    /// plot area to it). None if nothing is pending.
+    pub fn take_open_request(&self) -> Option<(ChartKind, f32, f32)> {
+        let mut st = self.hover.borrow_mut();
+        let key = st.want_open.take()?;
+        let kind = ChartKind::from_key(&key)?;
+        let b = st.bounds.get(&key)?;
         Some((kind, f32::from(b.origin.y), f32::from(b.size.height)))
     }
 
-    pub fn mark_opened(&self) {
-        self.hover.borrow_mut().entered = None;
+    /// True while the pointer is still over some chart in this panel.
+    pub fn pointer_on_chart(&self) -> bool {
+        self.hover.borrow().inside
     }
 }
 

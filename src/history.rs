@@ -179,6 +179,11 @@ fn db_path() -> Option<PathBuf> {
 }
 
 impl History {
+    /// The shared SQLite connection (settings live in the same db).
+    pub fn db(&self) -> Option<&Connection> {
+        self.db.as_ref()
+    }
+
     pub fn open_db(&mut self) {
         let Some(path) = db_path() else { return };
         let Ok(conn) = Connection::open(&path) else {
