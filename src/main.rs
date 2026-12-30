@@ -111,6 +111,23 @@ fn main() {
             frontmost: Cell::new(0),
         });
 
+        if std::env::var("MACMON_DEBUG").is_ok() {
+            cx.spawn({
+                let state = state.clone();
+                async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let _ = cx.update(|_cx| {
+                        if let (Some(items), Some(mtm)) =
+                            (state.items.borrow().as_ref(), objc2::MainThreadMarker::new())
+                        {
+                            items.debug_content_insets(mtm);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+
         // Long-term history: open the SQLite store and read back buckets.
         {
             let mut hist = state.history.lock().unwrap();
