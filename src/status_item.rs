@@ -435,7 +435,7 @@ fn render_net(s: &crate::sensors::Sample) -> Retained<NSImage> {
     let attrs = NSMutableDictionary::<NSString, AnyObject>::new();
     attrs.insert(
         ns_string!("NSFont"),
-        &*NSFont::monospacedDigitSystemFontOfSize_weight(10.0, 0.6),
+        &*NSFont::monospacedDigitSystemFontOfSize_weight(10.0, 0.0),
     );
     attrs.insert(ns_string!("NSColor"), &*NSColor::blackColor());
     let make = |text: &str| unsafe {
@@ -451,7 +451,11 @@ fn render_net(s: &crate::sensors::Sample) -> Retained<NSImage> {
         size.width
     };
     let (w_up, w_down) = (width_of(&a_up), width_of(&a_down));
-    let w = (pad + arrow_w + gap + w_up.max(w_down) + pad).ceil();
+    // Fixed width (the widest value the format can produce: four digits and
+    // a unit), so the item never resizes as the rate changes; the values
+    // are right-aligned inside it.
+    let widest = make("8888 MB/s");
+    let w = (pad + arrow_w + gap + width_of(&widest) + pad).ceil();
 
     let handler: RcBlock<dyn Fn(CGRect) -> Bool> = RcBlock::new(move |dst: CGRect| -> Bool {
         // Flipped context: origin top-left, y down.
@@ -497,10 +501,20 @@ fn disk_root_used_ratio() -> Option<f32> {
 
 /// Bytes/s formatting like iStat's item ("1.04 MB/s", "6 KB/s") — iStat shows
 /// bytes, not bits, so the numbers read 8× smaller.
+/// Rate for the menu bar: three significant digits ("940 KB/s", "9.99 MB/s",
+/// "99.9 MB/s"), so it always fits the item's fixed width.
 pub fn fmt_bytes_compact(bytes_per_sec: f64) -> String {
     let b = bytes_per_sec.max(0.0);
-    if b >= 1e9 {
+    if b >= 1e11 {
+        format!("{:.0} GB/s", b / 1e9)
+    } else if b >= 1e10 {
+        format!("{:.1} GB/s", b / 1e9)
+    } else if b >= 1e9 {
         format!("{:.2} GB/s", b / 1e9)
+    } else if b >= 1e8 {
+        format!("{:.0} MB/s", b / 1e6)
+    } else if b >= 1e7 {
+        format!("{:.1} MB/s", b / 1e6)
     } else if b >= 1e6 {
         format!("{:.2} MB/s", b / 1e6)
     } else if b >= 1e3 {

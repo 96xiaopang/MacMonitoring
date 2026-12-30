@@ -290,6 +290,10 @@ fn main() {
                 // 1. pointer on the chart → opens
                 let _ = cx.update(|cx| enter(cx, "net"));
                 pause(1).await;
+                if std::env::var("MACMON_HOVER_OPEN").is_ok() {
+                    eprintln!("HOVER-TEST leaving the window open (MACMON_HOVER_OPEN)");
+                    return;
+                }
                 let first = cx.update(hist);
                 ok &= step(1, "enter", first, true);
                 // 2. pointer leaves the chart and the window → the poll closes it
@@ -712,14 +716,23 @@ fn poll_history_window(cx: &mut App, state: &Rc<AppState>) {
         let _ = handle.update(cx, |_, window, _| window.remove_window());
         *state.history_frame.borrow_mut() = None;
     }
-    let Some((panel_x, panel_y, panel_w, display_id, screen_h, origin_x, top_y)) =
+    // Display geometry only (constant); the panel's position comes from its
+    // real screen rect, not from re-deriving it from the status item — the
+    // item moves when its text changes, the open panel doesn't.
+    let Some((_, _, _, display_id, screen_h, origin_x, top_y)) =
         panel_anchor_for(state, panel_kind)
     else {
         return;
     };
-    // iStat's big graph is about this size — compact, beside the panel.
+    let Some((rect_x, rect_y, panel_w, panel_h)) = *state.panel_rect.borrow() else {
+        return;
+    };
+    let panel_x = rect_x - origin_x;
+    let panel_y = top_y - (rect_y + panel_h);
+    // iStat's big graph is about this size — compact, beside the panel,
+    // flush against its left edge (right edge if there's no room).
     let (hw, hh) = (560.0f64, 330.0f64);
-    let x = if panel_x >= hw + 24.0 { panel_x - hw } else { panel_x + panel_w };
+    let x = if panel_x >= hw { panel_x - hw } else { panel_x + panel_w };
     // Align the big plot's top with the small chart's top, keeping the whole
     // window on screen.
     let want_y = panel_y + f64::from(small_y) - f64::from(panel::HISTORY_PLOT_TOP);
