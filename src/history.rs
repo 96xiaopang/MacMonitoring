@@ -196,14 +196,63 @@ impl History {
                 eprintln!("history: create {table}: {e}");
             }
         }
-        // The earlier averaged-bucket tables are superseded by the slot
-        // tables (they held minute/10-min/hour averages, not samples).
+        // Versions before the slot tables stored averaged buckets
+        // (samples_min / samples_10m / samples_1h). Move what they held into
+        // the slot tables (best effort: an average placed at its slot) and
+        // only then drop them, so an upgrade keeps the history it had.
+        Self::migrate_legacy(&conn);
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS samples_min; DROP TABLE IF EXISTS samples_10m; DROP TABLE IF EXISTS samples_1h;",
         );
         let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
         self.db = Some(conn);
         self.read_back();
+    }
+
+    /// Copy rows of a legacy averaged table into a slot table, snapping each
+    /// timestamp to the slot grid (newer versions of the same slot win).
+    fn migrate_table(conn: &Connection, from: &str, to: &str, slot: i64) {
+        let exists = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+                [from],
+                |_| Ok(()),
+            )
+            .is_ok();
+        if !exists {
+            return;
+        }
+        let cols = COL_NAMES.join(", ");
+        let placeholders = COL_NAMES.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let Ok(mut stmt) = conn.prepare(&format!("SELECT t, {cols} FROM {from} ORDER BY t")) else {
+            return;
+        };
+        let rows: Vec<(i64, [f64; COLS])> = stmt
+            .query_map([], |r| {
+                let t: i64 = r.get(0)?;
+                let mut c = [0.0f64; COLS];
+                for (i, v) in c.iter_mut().enumerate() {
+                    *v = r.get::<_, f64>(i + 1).unwrap_or(0.0);
+                }
+                Ok((t, c))
+            })
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        let sql = format!("INSERT OR REPLACE INTO {to} (t, {cols}) VALUES (?, {placeholders})");
+        for (t, c) in rows {
+            let snapped = (t / slot) * slot;
+            let params: Vec<&dyn rusqlite::ToSql> = std::iter::once(&snapped as &dyn rusqlite::ToSql)
+                .chain(c.iter().map(|v| v as &dyn rusqlite::ToSql))
+                .collect();
+            let _ = conn.execute(&sql, params.as_slice());
+        }
+    }
+
+    fn migrate_legacy(conn: &Connection) {
+        Self::migrate_table(conn, "samples_min", "hist_1h", 6);
+        Self::migrate_table(conn, "samples_min", "hist_24h", 144);
+        Self::migrate_table(conn, "samples_1h", "hist_7d", 1008);
+        Self::migrate_table(conn, "samples_1h", "hist_30d", 4320);
     }
 
     /// Load the persisted slot rows of every range and drop what is past
