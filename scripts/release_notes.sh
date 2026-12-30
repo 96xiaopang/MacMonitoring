@@ -17,11 +17,12 @@ iStat Menus 风格的 macOS 菜单栏系统监控,Rust + [gpui-kit](https://gith
 
 | 文件 | 适用机型 |
 |---|---|
-| \`MacMonitoring-$VERSION-macos-arm64.zip\` | Apple Silicon(M1 / M2 / M3 / M4) |
-| \`MacMonitoring-$VERSION-macos-x86_64.zip\` | Intel |
+| \`MacMonitoring-$VERSION-macos-arm64.dmg\` | Apple Silicon(M1 / M2 / M3 / M4) |
+| \`MacMonitoring-$VERSION-macos-x86_64.dmg\` | Intel |
 
-解压后把 \`MacMonitoring.app\` 拖进「应用程序」,双击启动;菜单栏会出现六个监控图标
+打开 .dmg,把 \`MacMonitoring.app\` 拖进旁边的「Applications」,再从「应用程序」启动;菜单栏会出现六个监控图标
 (网络 / 传感器 / CPU / 内存 / 磁盘 / 电池),点击弹出面板,右键打开菜单与设置。
+同名 \`.zip\` 是同一个 .app 的压缩包,给想手动解压的用户。
 
 首次打开:应用是 ad-hoc 签名(没有 Apple 开发者证书),从网上下载后 macOS 会拦一次——
 在「系统设置 → 隐私与安全性」里点「仍要打开」,或在终端执行:

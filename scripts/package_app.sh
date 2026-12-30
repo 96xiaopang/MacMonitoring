@@ -1,7 +1,11 @@
 #!/bin/bash
-# Wrap an already-built binary in MacMonitoring.app and zip it for release:
+# Wrap an already-built binary for release, following the GPUI Kit packaging
+# guide (https://gpui-kit.com/zh-CN/docs/packaging):
 #   scripts/package_app.sh <binary> <arch: arm64|x86_64> <out-dir>
-# → <out-dir>/MacMonitoring.app, MacMonitoring-<version>-macos-<arch>.zip (+ .sha256)
+# → <out-dir>/MacMonitoring.app
+#   MacMonitoring-<version>-macos-<arch>.dmg   installer: the .app + a link to /Applications
+#   MacMonitoring-<version>-macos-<arch>.zip   the same .app, for manual unzip
+#   <each of the above>.sha256
 # The version comes from Cargo.toml. Used by build_app.sh (local) and by the
 # GitHub Actions release workflow (arm64 + Intel).
 set -euo pipefail
@@ -11,6 +15,10 @@ ARCH="${2:?arch (arm64 / x86_64)}"
 OUT="${3:?output dir}"
 [[ -x "$BIN" ]] || { echo "no such binary: $BIN" >&2; exit 1; }
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+NAME="MacMonitoring-$VERSION-macos-$ARCH"
+mkdir -p "$OUT"
+
+# --- .app: Contents/Info.plist, MacOS/, Resources/ ---
 APP="$OUT/MacMonitoring.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -39,13 +47,32 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 sed -i '' "s/__VERSION__/$VERSION/g" "$APP/Contents/Info.plist"
-# Ad-hoc signature: SMAppService refuses unsigned bundles.
+plutil -lint "$APP/Contents/Info.plist"
+# Ad-hoc signature (SMAppService refuses unsigned bundles). The guide is
+# explicit that this is only good for local testing: public distribution needs
+# a Developer ID signature plus notarization.
 codesign --force --sign - "$APP" 2>/dev/null
-ZIP="MacMonitoring-$VERSION-macos-$ARCH.zip"
-# ditto keeps the bundle (signature included) intact; `zip -r` may not.
-# --norsrc drops xattrs (quarantine, provenance) so the zip has no `._*`
-# AppleDouble files (--noextattr only works together with --norsrc).
-rm -f "$OUT/$ZIP" "$OUT/$ZIP.sha256"
-ditto -c -k --keepParent --norsrc --noqtn "$APP" "$OUT/$ZIP"
-(cd "$OUT" && shasum -a 256 "$ZIP" > "$ZIP.sha256")
-echo "packaged $OUT/$ZIP ($(du -h "$OUT/$ZIP" | cut -f1))"; cat "$OUT/$ZIP.sha256"
+codesign --verify --deep --strict "$APP"
+
+rm -f "$OUT/$NAME".dmg "$OUT/$NAME".zip "$OUT/$NAME".*.sha256
+# --- .dmg: the verified .app in a staging dir, plus a link to /Applications ---
+DMG_ROOT="$(mktemp -d /tmp/macmon-dmg-root.XXXXXX)"
+cp -R "$APP" "$DMG_ROOT/MacMonitoring.app"
+ln -s /Applications "$DMG_ROOT/Applications"
+hdiutil create -volname MacMonitoring -srcfolder "$DMG_ROOT" -format UDZO -ov "$OUT/$NAME.dmg" -quiet
+rm -rf "$DMG_ROOT"
+# --- .zip: ditto keeps the bundle intact; --norsrc drops xattrs so the zip
+#     has no `._*` AppleDouble files (--noextattr only works with --norsrc) ---
+ditto -c -k --keepParent --norsrc --noqtn "$APP" "$OUT/$NAME.zip"
+
+# --- checks from the guide's "发布前验证" that can run on the build machine ---
+hdiutil verify -quiet "$OUT/$NAME.dmg"
+MNT="$(mktemp -d /tmp/macmon-dmg-mnt.XXXXXX)"
+hdiutil attach "$OUT/$NAME.dmg" -readonly -nobrowse -noautoopen -mountpoint "$MNT" -quiet
+codesign --verify --deep --strict "$MNT/MacMonitoring.app"
+got="$(lipo -archs "$MNT/MacMonitoring.app/Contents/MacOS/MacMonitoring")"
+[[ "$got" == "$ARCH" ]] || { echo "dmg holds a $got binary, expected $ARCH" >&2; exit 1; }
+[[ "$(readlink "$MNT/Applications")" == "/Applications" ]] || { echo "dmg lacks the /Applications link" >&2; exit 1; }
+hdiutil detach "$MNT" -quiet && rmdir "$MNT"
+(cd "$OUT" && shasum -a 256 "$NAME.dmg" "$NAME.zip" | while read -r sum f; do echo "$sum  $f" > "$f.sha256"; done)
+echo "packaged $OUT/$NAME.dmg ($(du -h "$OUT/$NAME.dmg" | cut -f1)) and $NAME.zip"; cat "$OUT/$NAME".*.sha256

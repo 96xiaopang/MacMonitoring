@@ -1,5 +1,6 @@
 # Release: build the arm64 and Intel (x86_64) apps on GitHub Actions and
-# attach the zips to the GitHub Release directly.
+# attach the DMGs (and zips) to the GitHub Release directly, packaged as in
+# the GPUI Kit packaging guide (scripts/package_app.sh).
 #
 # No upload-artifact / download-artifact / cache anywhere — those are what
 # counts against Actions storage. Release assets uploaded with
@@ -76,7 +77,7 @@ jobs:
       - name: Package
         run: scripts/package_app.sh target/${{ matrix.target }}/release/MacMonitoring ${{ matrix.arch }} dist
       - name: Attach to the release
-        run: gh release upload "${{ needs.prepare.outputs.tag }}" dist/*.zip dist/*.sha256 --clobber
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" dist/*.dmg dist/*.zip dist/*.sha256 --clobber
 
   publish:
     needs: [prepare, build]

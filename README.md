@@ -16,8 +16,8 @@ iStat Menus 风格的 macOS 菜单栏系统监控,Rust + [gpui-kit](https://gith
 ## 运行
 
 已编译版本见 [Releases](https://github.com/96xiaopang/MacMonitoring/releases):下载
-`MacMonitoring-<版本>-macos-arm64.zip`(Apple Silicon)或 `MacMonitoring-<版本>-macos-x86_64.zip`(Intel),
-解压后把 `MacMonitoring.app` 拖进「应用程序」。应用是 ad-hoc 签名
+`MacMonitoring-<版本>-macos-arm64.dmg`(Apple Silicon)或 `MacMonitoring-<版本>-macos-x86_64.dmg`(Intel),
+打开后把 `MacMonitoring.app` 拖进「Applications」。应用是 ad-hoc 签名
 (没有 Apple 开发者证书),从网上下载后首次打开 macOS 会拦一次:在「系统设置 → 隐私与安全性」里点「仍要打开」,
 或执行 `xattr -dr com.apple.quarantine /Applications/MacMonitoring.app`。
 
@@ -65,6 +65,13 @@ git tag -a v0.0.1 -m "MacMonitoring 0.0.1" && git push origin v0.0.1
 两个架构并行构建(`macos-15` / `macos-15-intel`),各自用 `scripts/package_app.sh` 打包后直接
 `gh release upload` → 全部成功后 `publish` 把 SHA-256 追加进发行说明并正式发布(任一架构失败就保持 Draft,
 不会发出半成品)。在 Actions 页面手动触发(`workflow_dispatch`)只刷新 Draft 里的附件,不自动发布。
+
+打包按 GPUI Kit 官方的 [Packaging 指南](https://gpui-kit.com/zh-CN/docs/packaging)做(`scripts/package_app.sh`):
+组装 `.app` → `plutil -lint` 与 `codesign --verify --deep --strict` → 把 `.app` 连同指向 `/Applications` 的链接
+放进暂存目录,`hdiutil create -format UDZO` 做成 `.dmg`(另附同名 `.zip` 供手动解压)→ 挂载后核对架构、
+签名与链接 → 生成 SHA-256。签名是 ad-hoc 的(免费,不需要开发者账号):指南要求面向公众分发时使用
+Developer ID 签名并公证,那需要 Apple Developer Program($99/年),所以用户首次打开要在
+「系统设置 → 隐私与安全性」点「仍要打开」。
 
 版本号只写在 `Cargo.toml` 里,`Info.plist` 从它读取;发行说明正文在 `scripts/release_notes.sh`。
 
@@ -276,7 +283,7 @@ docs/screenshots/     # README 用的界面截图(六个面板 + 历史大图窗
 └── release.yml        # Actions 发布:arm64 + Intel 构建,直传 Release(无 artifacts/cache)
 scripts/
 ├── build_app.sh       # 本地:cargo build → package_app.sh;--install 装到 /Applications
-├── package_app.sh     # 任意架构的二进制 → MacMonitoring.app + zip + sha256(本地与 Actions 共用)
+├── package_app.sh     # 任意架构的二进制 → MacMonitoring.app + dmg + zip + sha256(按官方 Packaging 指南)
 ├── release_notes.sh   # Release 发行说明正文
 ├── make_icon.sh       # 母版 → AppIcon.icns(sips + iconutil)
 └── icon/              # 重新合成母版的工具(mask.swift 连续圆角蒙版 / compose.py 合成)
