@@ -148,10 +148,11 @@ pub struct History {
     /// 1-hour buckets, ~31 days.
     pub hour1: VecDeque<MetricRow>,
     /// Current 1-minute accumulator: sum / max per column, and the number
-    /// of samples in it (a minute holds however many ticks fit — not 30).
+    /// of samples that had a value for it (a minute holds however many
+    /// ticks fit — not 30 — and a slow sensor may be unknown for a sample).
     agg_sum: [f64; COLS],
     agg_max: [f32; COLS],
-    agg_n: u32,
+    agg_n: [u32; COLS],
     cur_minute: i64,
     cur10: Vec<MetricRow>,
     cur60: Vec<MetricRow>,
@@ -354,7 +355,13 @@ impl History {
         self.last = Some(s.clone());
 
         // ----- long term accumulation -----
+        // `known[i]` = this sample has a value for column i. The slow sensors
+        // (temperature, power, fan) may have none yet — right after a fresh
+        // start, or if a read failed. Those samples are left out of that
+        // column's average instead of writing a fake 0 (which showed up as
+        // dips to 0 °C in the history charts).
         let mut v = [0f32; COLS];
+        let mut known = [true; COLS];
         v[C_CPU] = (s.cpu.user + s.cpu.system) * 100.0;
         v[C_USER] = s.cpu.user * 100.0;
         v[C_SYS] = s.cpu.system * 100.0;
@@ -366,10 +373,17 @@ impl History {
         v[C_DW] = s.disk.write as f32;
         v[C_BAT] = s.battery.percent;
         v[C_LOAD1] = s.loadavg[0] as f32;
-        v[C_CTEMP] = self.cpu_temp.last().unwrap_or(0.0);
-        v[C_GTEMP] = self.gpu_temp.last().unwrap_or(0.0);
-        v[C_PWR] = self.power.last().unwrap_or(0.0);
-        v[C_FAN] = self.fan.last().unwrap_or(0.0);
+        for (col, series) in [
+            (C_CTEMP, &self.cpu_temp),
+            (C_GTEMP, &self.gpu_temp),
+            (C_PWR, &self.power),
+            (C_FAN, &self.fan),
+        ] {
+            match series.last() {
+                Some(x) => v[col] = x,
+                None => known[col] = false,
+            }
+        }
         let minute = now_epoch() / 60;
         if self.cur_minute == 0 {
             self.cur_minute = minute;
@@ -378,22 +392,30 @@ impl History {
         if minute != self.cur_minute {
             let t = self.cur_minute * 60;
             let mut c = [0f32; COLS];
-            let n = self.agg_n.max(1) as f64;
+            let prev = self.min1.back().map(|r| r.cols());
             for i in 0..COLS {
-                c[i] = (self.agg_sum[i] / n) as f32;
+                c[i] = if self.agg_n[i] > 0 {
+                    (self.agg_sum[i] / self.agg_n[i] as f64) as f32
+                } else {
+                    // Nothing measured for this column in the whole minute:
+                    // carry the previous bucket's value forward, not a 0.
+                    prev.map(|p| p[i]).unwrap_or(0.0)
+                };
             }
             let row = MetricRow::from_cols(t, &c);
             self.agg_sum = [0.0; COLS];
             self.agg_max = [0.0; COLS];
-            self.agg_n = 0;
+            self.agg_n = [0; COLS];
             self.cur_minute = minute;
             self.push_bucket(row);
         }
         for i in 0..COLS {
-            self.agg_sum[i] += v[i] as f64;
-            self.agg_max[i] = self.agg_max[i].max(v[i]);
+            if known[i] {
+                self.agg_sum[i] += v[i] as f64;
+                self.agg_max[i] = self.agg_max[i].max(v[i]);
+                self.agg_n[i] += 1;
+            }
         }
-        self.agg_n += 1;
     }
 }
 

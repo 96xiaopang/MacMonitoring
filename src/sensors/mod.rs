@@ -299,7 +299,11 @@ impl Sampler {
             self.net_prev = per_net;
         }
 
-        if slow {
+        // Slow readers: SMC sensors, power, GPU. Re-read on `slow` ticks and
+        // on the very first tick (nothing cached yet); on the others reuse the
+        // last readings — they move slowly and an SMC read costs ~17 ms.
+        let cached = self.slow.take();
+        let (sensors, power, gpu) = if slow || cached.is_none() {
             let mut sensors = Vec::new();
             let mut power = Power::default();
             if let (Some(conn), Some(keys)) = (self.smc.as_ref(), self.smc_keys.as_ref()) {
@@ -322,11 +326,17 @@ impl Sampler {
             }
             let gpu = self.gpu.sample();
             lap("gpu", &mut t);
-            self.slow = Some((sensors, power, gpu));
-        }
-        let (sensors, power, gpu) = match self.slow.take() {
-            Some(v) => v,
-            None => (Vec::new(), Power::default(), self.gpu.sample()),
+            // A tick where every SMC read failed must keep the previous
+            // readings instead of replacing them with nothing.
+            if sensors.is_empty() {
+                if let Some((prev_s, prev_p, _)) = cached {
+                    sensors = prev_s;
+                    power = prev_p;
+                }
+            }
+            (sensors, power, gpu)
+        } else {
+            cached.expect("cached when not rereading")
         };
         self.slow = Some((sensors.clone(), power.clone(), gpu));
         let battery = self.battery.sample();
