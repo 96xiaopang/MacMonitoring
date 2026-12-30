@@ -239,7 +239,9 @@ impl Sampler {
 
     /// One sampling tick. `per_net` is nettop's per-pid cumulative
     /// (bytes_in, bytes_out); rates come from the delta between runs.
-    pub fn sample(&mut self, per_net: HashMap<i32, (u64, u64)>) -> Sample {
+    /// `procs`: sample per-process stats (a scan of every process — only
+    /// needed while a panel that lists processes is open).
+    pub fn sample(&mut self, per_net: HashMap<i32, (u64, u64)>, procs: bool) -> Sample {
         let now = Instant::now();
         let dt = self
             .last
@@ -251,7 +253,7 @@ impl Sampler {
         let (mem, pages) = self.mem.sample();
         let (net, ifaces) = self.net.sample(dt);
         let disk = self.disk.sample(dt);
-        let mut procs = self.procs.sample(dt);
+        let mut procs = if procs { self.procs.sample() } else { Vec::new() };
 
         // Merge per-process network rates from the nettop deltas.
         {

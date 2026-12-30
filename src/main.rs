@@ -82,6 +82,23 @@ fn main() {
         dump_smc();
         return;
     }
+    // Self-check of per-process CPU%: two samples 2 s apart, top 3 printed.
+    // Compare with Activity Monitor's % CPU / core count.
+    if std::env::var("MACMON_PROC_TEST").is_ok() {
+        let mut procs = sensors::processes::ProcReader::new();
+        procs.sample();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        for p in procs.sample().into_iter().take(3) {
+            println!("PROC-TEST {:<28} cpu {:.1}%  mem {} MB", p.name, p.cpu, p.mem_bytes / 1024 / 1024);
+        }
+        println!(
+            "PROC-TEST cores={} (a process pegging one core should read ~{:.0}%)",
+            sensors::cpu::core_count(),
+            100.0 / sensors::cpu::core_count().max(1) as f64
+        );
+        return;
+    }
+
     // Self-check of the battery reader (and the full sampler): N reads in a
     // row, counting the ones that come back empty.
     if let Ok(n) = std::env::var("MACMON_BATTERY_TEST") {
@@ -95,7 +112,7 @@ fn main() {
             if !b.present || b.percent <= 0.0 {
                 bad += 1;
             }
-            let s = sampler.sample(std::collections::HashMap::new());
+            let s = sampler.sample(std::collections::HashMap::new(), true);
             if !s.battery.present || s.battery.percent <= 0.0 {
                 full_bad += 1;
             }
@@ -208,13 +225,24 @@ fn main() {
             async move |cx| {
                 let mut sampler = sensors::Sampler::new();
                 loop {
-                    // nettop spawns a process; run it off the main thread.
-                    let per_net = cx
-                        .background_executor()
-                        .spawn(async { sensors::network::nettop_per_proc() })
-                        .await;
+                    // Per-process data is only shown in panels: the process
+                    // scan runs while one of those panels is open, nettop (a
+                    // subprocess) only while the network panel is. Idle, the
+                    // tick is just the cheap system counters.
+                    let open = state.panel.borrow().as_ref().map(|(k, _, _)| *k);
+                    let want_procs = matches!(
+                        open,
+                        Some(PanelKind::Cpu | PanelKind::Memory | PanelKind::Disk | PanelKind::Network)
+                    );
+                    let per_net = if open == Some(PanelKind::Network) {
+                        cx.background_executor()
+                            .spawn(async { sensors::network::nettop_per_proc() })
+                            .await
+                    } else {
+                        std::collections::HashMap::new()
+                    };
                     let per_net_len = per_net.len();
-                    let sample = sampler.sample(per_net);
+                    let sample = sampler.sample(per_net, want_procs);
                     if std::env::var("MACMON_DEBUG").is_ok() {
                         eprintln!(
                             "tick: net_pids={} ifaces={} net=(rx {:.1} KB/s, tx {:.1} KB/s)",
@@ -967,7 +995,7 @@ fn dump_smc() {
     println!("loadavg = {:?}", sensors::cpu::loadavg());
     println!("uptime = {}", sensors::cpu::uptime_secs());
     let mut procs = sensors::processes::ProcReader::new();
-    let list = procs.sample(1.0);
+    let list = procs.sample();
     for p in list.iter().take(5) {
         println!("proc {} cpu {:.1}% mem {}", p.name, p.cpu, p.mem_bytes / 1024 / 1024);
     }

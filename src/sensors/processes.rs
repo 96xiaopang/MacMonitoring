@@ -2,6 +2,7 @@
 //! iStat Menus' per-panel PROCESSES tables.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 // Explicit libproc link: `proc_pidpath` reached through libSystem alone
 // resolves to a stub that always fails.
@@ -63,24 +64,40 @@ pub struct ProcStat {
 }
 
 pub struct ProcReader {
-    prev: HashMap<i32, (u64, u64, u64, u64)>, // utime, stime, disk_r, disk_w (µs / bytes)
+    /// utime, stime (mach ticks), disk_r, disk_w (bytes) at the last snapshot.
+    prev: HashMap<i32, (u64, u64, u64, u64)>,
+    /// Process names resolved once per pid (`proc_pidpath` is a sysctl each).
+    names: HashMap<i32, String>,
+    last: Option<Instant>,
 }
 
 impl ProcReader {
     pub fn new() -> Self {
         Self {
             prev: HashMap::new(),
+            names: HashMap::new(),
+            last: None,
         }
     }
 
-    /// Snapshot all processes, computing CPU% and disk rates from deltas.
+    /// Snapshot all processes, computing CPU% and disk rates from deltas
+    /// since the previous snapshot (whenever that was — this runs only while
+    /// a panel shows processes).
     /// Returns every process sorted by CPU desc; callers filter/slice.
-    pub fn sample(&mut self, dt: f64) -> Vec<ProcStat> {
-        let dt = dt.max(0.001);
-        let Some(current) = snapshot() else {
+    pub fn sample(&mut self) -> Vec<ProcStat> {
+        let now = Instant::now();
+        let dt = self
+            .last
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .unwrap_or(0.0)
+            .max(0.001);
+        self.last = Some(now);
+        let Some(current) = snapshot(&mut self.names) else {
             return Vec::new();
         };
+        self.names.retain(|pid, _| current.contains_key(pid));
         let ncores = super::cpu::core_count().max(1) as f64;
+        let ns_per_tick = timebase_ns_per_tick();
         let mut out = Vec::with_capacity(current.len());
         let mut next_prev = HashMap::with_capacity(current.len());
         for (pid, (name, ru)) in current {
@@ -91,8 +108,11 @@ impl ProcReader {
             let du = ru.ri_user_time.saturating_sub(pu) as f64;
             let ds = ru.ri_system_time.saturating_sub(ps) as f64;
             // First sample of a pid carries cumulative times: no rate yet.
+            // The times are mach absolute-time ticks (24 MHz on Apple
+            // Silicon), not the nanoseconds the header promises; as a share
+            // of the whole machine, like the panel's totals.
             let cpu = if had_prev {
-                ((du + ds) / 1e6 / dt / ncores * 100.0) as f32
+                (((du + ds) * ns_per_tick) / 1e9 / dt / ncores * 100.0) as f32
             } else {
                 0.0
             };
@@ -123,7 +143,31 @@ impl ProcReader {
 
 type Snapshot = HashMap<i32, (String, RUsageInfoV3)>;
 
-fn snapshot() -> Option<Snapshot> {
+/// Nanoseconds per mach absolute-time tick (1 on Intel, 125/3 on Apple
+/// Silicon); `proc_pid_rusage` reports CPU times in those ticks.
+fn timebase_ns_per_tick() -> f64 {
+    static NS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| {
+        #[repr(C)]
+        struct TimebaseInfo {
+            numer: u32,
+            denom: u32,
+        }
+        #[link(name = "System", kind = "dylib")]
+        unsafe extern "C" {
+            fn mach_timebase_info(info: *mut TimebaseInfo) -> libc::c_int;
+        }
+        let mut tb = TimebaseInfo { numer: 1, denom: 1 };
+        unsafe { mach_timebase_info(&mut tb) };
+        if tb.denom == 0 {
+            1.0
+        } else {
+            f64::from(tb.numer) / f64::from(tb.denom)
+        }
+    })
+}
+
+fn snapshot(names: &mut HashMap<i32, String>) -> Option<Snapshot> {
     unsafe {
         // Probe the count, then fetch.
         let mut n = proc_listallpids(std::ptr::null_mut(), 0);
@@ -153,7 +197,10 @@ fn snapshot() -> Option<Snapshot> {
             {
                 continue;
             }
-            let name = proc_name(pid);
+            let name = names
+                .entry(pid)
+                .or_insert_with(|| proc_name(pid))
+                .clone();
             map.insert(pid, (name, ru));
         }
         Some(map)

@@ -97,6 +97,10 @@ scripts/build_app.sh --install      # …并复制到 /Applications
 
 其它踩过的坑:
 
+- `proc_pid_rusage` 的 `ri_user_time/ri_system_time` 在 Apple Silicon 上是 **mach 时基 tick(24 MHz)**,不是头文件写的纳秒
+  (Intel 上 tick = ns 所以没人发现)。直接当纳秒/微秒用会把进程 CPU% 放大几十倍;要用 `mach_timebase_info` 换算;
+- 空闲时不要做只有面板才需要的事:`nettop` 子进程(每进程网速)只在网络面板打开时跑,全进程扫描只在列进程的面板打开时跑,
+  进程名按 pid 缓存(`proc_pidpath` 是一次 sysctl);
 - 每分钟聚合求平均时不能写死"每分钟 30 个样本":采样 tick 有耗时、应用会重启,实际样本数是 28、29 或 2,
   固定除以 30 会把所有列按 n/30 低估(电池恒为 100% 时最显眼:被记成 6.67%、93.33%…)。要累加样本数再除;
 - `if let Some(x) = cell.borrow_mut().take() { … *cell.borrow_mut() = … }` 会 **双重借用 panic**:
@@ -151,6 +155,7 @@ MACMON_MENU=1 cargo run            # 启动 2 秒后自动弹出网络图标的�
 MACMON_LOGIN_TEST=1 cargo run      # 注册→查询→注销 开机自启,打印结果后退出
 MACMON_HOVER_TEST=1 MACMON_OPEN=net cargo run   # 大图窗口开/关/重开 9 步自检,打印 VERDICT 后退出
 MACMON_BATTERY_TEST=150 cargo run  # 连续读 150 次电池(单独读 + 完整采样),统计空读数后退出
+MACMON_PROC_TEST=1 cargo run       # 两次采样(间隔 2 秒)打印 CPU 最高的 3 个进程;单核跑满应显示 ≈ 100/核数 %
 ```
 
 ## 已知限制
