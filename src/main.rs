@@ -21,6 +21,7 @@ use objc2::msg_send;
 use objc2::AnyThread;
 
 use objc2::rc::Retained;
+use objc2_app_kit::NSStatusItem;
 use objc2_foundation::NSInteger;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -110,23 +111,6 @@ fn main() {
             frontmost: Cell::new(0),
         });
 
-        if std::env::var("MACMON_DEBUG").is_ok() {
-            cx.spawn({
-                let state = state.clone();
-                async move |cx| {
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
-                    let _ = cx.update(|_cx| {
-                        if let (Some(items), Some(mtm)) =
-                            (state.items.borrow().as_ref(), objc2::MainThreadMarker::new())
-                        {
-                            items.debug_content_insets(mtm);
-                        }
-                    });
-                }
-            })
-            .detach();
-        }
-
         // Long-term history: open the SQLite store and read back buckets.
         {
             let mut hist = state.history.lock().unwrap();
@@ -163,9 +147,9 @@ fn main() {
             };
             // Right-click → context menu (toggles + settings + quit).
             let state_menu = state.clone();
-            let on_menu: Rc<dyn Fn(ItemKind, f64, f64)> = Rc::new(move |kind, x, y| {
+            let on_menu: Rc<dyn Fn(ItemKind)> = Rc::new(move |kind| {
                 let state = state_menu.clone();
-                show_context_menu(&state, kind, x, y);
+                show_context_menu(&state, kind);
             });
             match StatusItemGroup::install(on_click, on_menu, mtm) {
                 Some(group) => {
@@ -262,17 +246,14 @@ fn main() {
             .detach();
         }
 
-        // Debug: pop up the context menu without a click (MACMON_MENU=x,y in
-        // AppKit screen coords; MACMON_MENU_CANCEL=<secs> auto-closes it) —
-        // lets the menu be exercised without touching the mouse.
-        if let Some((x, y)) = std::env::var("MACMON_MENU").ok().and_then(|v| {
-            let mut it = v.split(',').map(|p| p.trim().parse::<f64>().ok());
-            Some((it.next()??, it.next()??))
-        }) {
+        // Debug: pop up the net item's context menu without a click
+        // (MACMON_MENU_CANCEL=<secs> auto-closes it) — lets the menu be
+        // exercised without touching the mouse.
+        if std::env::var("MACMON_MENU").is_ok() {
             let state2 = state.clone();
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                show_context_menu(&state2, ItemKind::Net, x, y);
+                show_context_menu(&state2, ItemKind::Net);
             })
             .detach();
         }
@@ -405,11 +386,11 @@ fn drain_menu_requests(cx: &mut App, state: &Rc<AppState>) {
 /// Right-click menu on a status item: per-icon show toggles, settings, quit.
 /// Runs entirely outside gpui's update: the menu tracks modally, and gpui
 /// timers would otherwise re-enter `App::update` while it does.
-fn show_context_menu(state: &Rc<AppState>, kind: ItemKind, x: f64, y: f64) {
+fn show_context_menu(state: &Rc<AppState>, kind: ItemKind) {
     use objc2::sel;
     use objc2::MainThreadOnly;
     use objc2_app_kit::{NSMenu, NSMenuItem, NSControlStateValueOn};
-    use objc2_foundation::{NSAutoreleasePool, NSPoint, NSString};
+    use objc2_foundation::{NSAutoreleasePool, NSString};
 
     let _pool = unsafe { NSAutoreleasePool::new() };
     let mtm = objc2::MainThreadMarker::new().expect("main thread");
@@ -478,10 +459,13 @@ fn show_context_menu(state: &Rc<AppState>, kind: ItemKind, x: f64, y: f64) {
     let menu_send = menu_ptr as usize;
     // Default: screen coordinates (nil view). Debug modes: "view" anchors to
     // the button, "mouse" pops at the pointer.
-    // Default: the explicit screen coordinates (nil view). Debug mode "item":
-    // the anchor a real right-click computes.
-    let mode = std::env::var("MACMON_MENU_MODE").unwrap_or_default();
-    let item_anchor = state.items.borrow().as_ref().and_then(|g| g.menu_anchor(kind, mtm));
+    // Hand the menu to the status item: AppKit positions it under the item
+    // and highlights the button while it tracks — the same as any other
+    // menu bar item's menu. `popUpStatusItemMenu:` is deprecated in favour of
+    // `menu`, but setting `menu` swallows the button's click action, which
+    // the left-click panel needs; this is the standard way around that.
+    let item = state.items.borrow().as_ref().and_then(|g| g.item(kind));
+    let item_send = item.as_ref().map(|i| Retained::into_raw(i.clone()) as usize);
     let debug = std::env::var("MACMON_DEBUG").is_ok();
     let cancel_after = std::env::var("MACMON_MENU_CANCEL")
         .ok()
@@ -502,17 +486,17 @@ fn show_context_menu(state: &Rc<AppState>, kind: ItemKind, x: f64, y: f64) {
         );
     }
     dispatch2::DispatchQueue::main().exec_async(move || {
-        if let Some(menu) = unsafe { Retained::from_raw(menu_send as *mut NSMenu) } {
+        if let (Some(menu), Some(item)) = (
+            unsafe { Retained::from_raw(menu_send as *mut NSMenu) },
+            item_send.and_then(|p| unsafe { Retained::from_raw(p as *mut NSStatusItem) }),
+        ) {
             if debug {
-                eprintln!("popping up context menu at ({x:.0}, {y:.0})");
+                eprintln!("popping up context menu");
             }
-            let (x, y) = match (mode.as_str(), item_anchor) {
-                ("item", Some((ax, ay))) => (ax, ay),
-                _ => (x, y),
-            };
-            let ok = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), None);
+            #[allow(deprecated)]
+            item.popUpStatusItemMenu(&menu);
             if debug {
-                eprintln!("context menu closed (mode={mode} ok={ok})");
+                eprintln!("context menu closed");
             }
         }
     });
@@ -661,6 +645,10 @@ fn close_panel(cx: &mut App, state: &Rc<AppState>) {
 /// panels), except the settings window — dismissing then is right too.
 fn poll_frontmost(cx: &mut App, state: &Rc<AppState>) {
     use objc2_app_kit::NSWorkspace;
+    // The hover self-check keeps its panel open whatever the user does.
+    if HOVER_TEST_ON.load(Ordering::Relaxed) {
+        return;
+    }
     let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else { return };
     let pid = front.processIdentifier() as i32;
     let prev = state.frontmost.replace(pid);

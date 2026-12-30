@@ -21,7 +21,6 @@ use objc2_app_kit::{
     NSCellImagePosition, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
     NSFont, NSImage, NSImageScaling,
     NSLineCapStyle, NSLineJoinStyle, NSStatusBar, NSStatusBarButton, NSStatusItem, NSScreen,
-    NSWindow,
     NSVariableStatusItemLength,
 };
 use objc2_foundation::{
@@ -34,7 +33,7 @@ use crate::history::History;
 type ClickHandler = Rc<dyn Fn(ItemKind)>;
 /// Right-click on an item: open the context menu at the current mouse
 /// position (handled in main.rs, which owns the settings and menu).
-pub type ContextMenuHandler = Rc<dyn Fn(ItemKind, f64, f64)>;
+pub type ContextMenuHandler = Rc<dyn Fn(ItemKind)>;
 
 /// Which metric a status item (and its panel) represents.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -60,7 +59,7 @@ define_class!(
 
     impl ClickTarget {
         #[unsafe(method(togglePanel:))]
-        fn toggle_or_menu(&self, sender: *mut AnyObject) {
+        fn toggle_or_menu(&self, _sender: *mut AnyObject) {
             // One action for both buttons: right-click (or ctrl-click) opens
             // the context menu, left-click toggles the panel.
             let mtm = MainThreadMarker::new().expect("main thread");
@@ -69,28 +68,8 @@ define_class!(
                 let ctrl = ev.modifierFlags().intersects(NSEventModifierFlags::Control);
                 let right = ev.r#type() == NSEventType::RightMouseUp || ctrl;
                 if right {
-                    // Screen coordinates (AppKit, origin bottom-left): the menu
-                    // is popped up with no view, so its location is screen-based.
-                    // Where QQ (and the other apps the user compares with) put
-                    // a status item's menu: top edge on the menu bar's bottom,
-                    // left edge where the icon's visible content ends — the
-                    // menu starts right after the icon, whatever part of it
-                    // was clicked.
-                    let p = ev.locationInWindow();
-                    let (x, y) = match ev.window(mtm) {
-                        Some(w) => {
-                            // The sender is the button; its cell knows where
-                            // the image/title actually sits inside the item.
-                            let content_right = unsafe { sender.cast::<NSStatusBarButton>().as_ref() }
-                                .and_then(|b| content_right_in_window(b, &w));
-                            (content_right.unwrap_or(p.x), w.frame().origin.y)
-                        }
-                        None => (p.x, p.y),
-                    };
-                    if std::env::var("MACMON_DEBUG").is_ok() {
-                        eprintln!("context menu request at screen ({x:.0}, {y:.0})");
-                    }
-                    (self.ivars().on_menu)(self.ivars().kind, x, y);
+                    // AppKit positions (and highlights) the menu itself.
+                    (self.ivars().on_menu)(self.ivars().kind);
                     return;
                 }
             }
@@ -104,18 +83,6 @@ impl ClickTarget {
         let this = Self::alloc().set_ivars(ivars);
         unsafe { msg_send![super(this), init] }
     }
-}
-
-/// Screen x of where a status bar button's visible content (image or title)
-/// ends — the status item window has padding the icon doesn't show, and the
-/// drawn images keep ~2pt of their own. The button is the window's content
-/// view, so its coordinates are the window's.
-fn content_right_in_window(button: &NSStatusBarButton, window: &NSWindow) -> Option<f64> {
-    let cell = button.cell()?;
-    let bounds = button.bounds();
-    let r = cell.imageRectForBounds(bounds);
-    let r = if r.is_empty() { cell.titleRectForBounds(bounds) } else { r };
-    Some(window.convertRectToScreen(r).origin.x + r.size.width - 2.0)
 }
 
 fn attach_click(
@@ -146,37 +113,12 @@ pub struct StatusItemGroup {
 }
 
 impl StatusItemGroup {
-    /// Debug (MACMON_DEBUG): per item, the window's right edge vs where the
-    /// visible content ends (screen coords), to check the menu's alignment.
-    pub fn debug_content_insets(&self, mtm: MainThreadMarker) {
-        for (kind, item) in &self.items {
-            let Some(button) = item.button(mtm) else { continue };
-            let Some(window) = button.window() else { continue };
-            let f = window.frame();
-            let cr = content_right_in_window(&button, &window);
-            eprintln!(
-                "{kind:?}: window=[{:.1}..{:.1}] content_right={cr:?}",
-                f.origin.x,
-                f.origin.x + f.size.width
-            );
-        }
-    }
-
-    /// Where the context menu of `kind` opens: (screen x, screen y), the same
-    /// the click handler computes.
-    pub fn menu_anchor(&self, kind: ItemKind, mtm: MainThreadMarker) -> Option<(f64, f64)> {
-        let button = self.button(kind, mtm)?;
-        let window = button.window()?;
-        Some((content_right_in_window(&button, &window)?, window.frame().origin.y))
-    }
-
-    /// The status bar button of one item (its window-local origin is the
-    /// button's bottom-left).
-    pub fn button(&self, kind: ItemKind, mtm: MainThreadMarker) -> Option<Retained<NSStatusBarButton>> {
+    /// The status item of one kind (the context menu pops up from it).
+    pub fn item(&self, kind: ItemKind) -> Option<Retained<NSStatusItem>> {
         self.items
             .iter()
             .find(|(k, _)| *k == kind)
-            .and_then(|(_, item)| item.button(mtm))
+            .map(|(_, item)| item.clone())
     }
 
     /// Create one status item per metric; `on_click(kind)` runs per click.

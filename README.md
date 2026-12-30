@@ -53,8 +53,9 @@ scripts/build_app.sh --install      # …并复制到 /Applications
 ## 右键菜单与设置
 
 在任意图标上**右键**(或 Ctrl 点击)弹出菜单:六个图标的显示开关(带勾选态)、「设置…」、「退出」。
-菜单用原生 `NSMenu` 实现,必须推迟到下一个 run-loop turn、在 gpui 的 `App::update` 之外弹出
-(它是模态跟踪,期间 gpui 定时器会重入 update);菜单项点击也不直接改状态,而是排队由轮询任务执行。
+菜单用原生 `NSMenu`,通过 `NSStatusItem.popUpStatusItemMenu:` 交给系统定位(和其它菜单栏应用一样);
+它必须推迟到下一个 run-loop turn、在 gpui 的 `App::update` 之外弹出(它是模态跟踪,期间 gpui 定时器会重入 update);
+菜单项点击也不直接改状态,而是排队由轮询任务执行。
 
 「设置…」打开设置窗口:同样的图标开关、开机自启(`SMAppService`,状态以系统为准)、采样间隔
 (1/2/3/5 秒)、网络速率单位(字节 KB/s 或比特 Kb/s)、显示公网 IP、点击面板外部自动收起,以及权限说明
@@ -101,8 +102,9 @@ scripts/build_app.sh --install      # …并复制到 /Applications
   推迟一轮(`dispatch_get_main_queue` 是 C 宏,自己声明 extern 会链接失败),ObjC 对象以裸指针跨闭包传递;
 - `popUpMenuPositioningItem:atLocation:inView:` 传 `view = nil` 时 location 是 **AppKit 屏幕坐标**
   (原点在主屏左下),传窗口内坐标会弹到别处或直接返回 NO;
-- 状态项菜单的摆法实测(macOS 15):系统 `statusItem.menu` 把菜单左边缘放在状态项窗口左边缘再左 15pt(与鼠标点哪无关);
-  经典 `popUpContextMenu:withEvent:forView:` 则是菜单左上角在鼠标点下的位置。本应用按 QQ 的样子:菜单从图标可见内容的右边缘开始;
+- 状态项的右键菜单不要自己算坐标:`statusItem.menu` 会吞掉按钮的点击(左键面板就没了),标准做法是右键时调用
+  `statusItem.popUpStatusItemMenu(menu)`(Swift 里叫 `popUpMenu(_:)`,虽标记弃用但仍是最省事的路),由 AppKit 定位、贴屏幕边缘;
+  非弃用的等价写法是 `statusItem.menu = m; button.performClick(nil); statusItem.menu = nil`。它必须在 gpui 的 `App::update` 之外调用;
 - `class!(SMAppService)` 在没链接 ServiceManagement.framework 时会 panic,`#[link(name = "ServiceManagement", kind = "framework")]`;
 
 - `sysctl("vm.loadavg")` 的 `struct loadavg` 是 **5 个 int + long fscale**(不是 3+int),
@@ -141,7 +143,7 @@ MACMON_DUMP_SMC=1 cargo run        # 扫描 SMC 温度/风扇/功率键并解码
 MACMON_DEBUG=1 cargo run           # SMC/系统调用失败时打印错误码 + 面板关闭原因
 MACMON_OPEN=net cargo run          # 启动 2 秒后自动打开指定面板(cpu/mem/disk/net/sensors/battery)
 MACMON_FORCE_MOUSE=1 cargo run     # 面板定位强制使用鼠标位置(调试 Bartender 场景)
-MACMON_MENU=x,y cargo run          # 启动 2 秒后在 AppKit 屏幕坐标处弹出右键菜单(MACMON_MENU_CANCEL=秒数 自动收起)
+MACMON_MENU=1 cargo run            # 启动 2 秒后自动弹出网络图标的右键菜单(MACMON_MENU_CANCEL=秒数 自动收起)
 MACMON_LOGIN_TEST=1 cargo run      # 注册→查询→注销 开机自启,打印结果后退出
 MACMON_HOVER_TEST=1 MACMON_OPEN=net cargo run   # 大图窗口开/关/重开 8 步自检,打印 VERDICT 后退出
 ```
