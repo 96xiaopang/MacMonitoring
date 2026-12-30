@@ -147,7 +147,22 @@ pub fn maybe_start(cx: &mut App, state: &Rc<AppState>) {
 fn start_hover_test(cx: &mut App, state: Rc<AppState>) {
     cx.spawn(async move |cx| {
         let pause = |secs: u64| cx.background_executor().timer(Duration::from_secs(secs));
-        pause(3).await; // the panel (MACMON_OPEN) is up
+        pause(2).await; // the panel (MACMON_OPEN) is up
+        // Wait until the panel exists and has painted its charts (the chart
+        // rects are recorded in the paint pass; the hover state needs them).
+        for _ in 0..60 {
+            let ready = cx.update(|cx| {
+                state
+                    .panel_entity()
+                    .map(|v| !v.read(cx).chart_rects().is_empty())
+                    .unwrap_or(false)
+            });
+            if ready {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+        }
+        pause(1).await;
 
         let enter = |cx: &mut App, key: &'static str| {
             if let Some(v) = state.panel_entity() {
@@ -231,11 +246,14 @@ fn start_hover_test(cx: &mut App, state: Rc<AppState>) {
         pause(1).await;
         let before = cx.update(hist);
         state.set_hover_test(false);
+        // The real pointer may be anywhere: answer "not on a chart".
+        state.set_hover_test_pt(Some(false));
         pause(1).await;
         let (eighth, stale) = cx.update(|cx| {
             let stale = state.panel_entity().map(|v| v.read(cx).pointer_on_chart()).unwrap_or(false);
             (hist(cx), stale)
         });
+        state.set_hover_test_pt(None);
         state.set_hover_test(true);
         ok &= step(8, "stale hover cleared, real pointer elsewhere", eighth, false);
         eprintln!(

@@ -88,6 +88,8 @@ pub struct AppState {
     /// wherever the user left it.
     hover_test: Cell<bool>,
     hover_test_in_hist: Cell<bool>,
+    /// Self-check override for "pointer is on a chart" (None = real pointer).
+    hover_test_pt: Cell<Option<bool>>,
 }
 
 impl AppState {
@@ -112,6 +114,7 @@ impl AppState {
             poll_rx: RefCell::new(Some(poll_rx)),
             hover_test: Cell::new(false),
             hover_test_in_hist: Cell::new(false),
+            hover_test_pt: Cell::new(None),
         })
     }
 
@@ -756,18 +759,22 @@ impl AppState {
     fn pointer_on_panel_chart(&self, cx: &mut App, view: &Entity<Panel>) -> bool {
         use objc2_app_kit::NSEvent;
         let hover_says_yes = view.read(cx).pointer_on_chart();
-        if self.hover_test.get() {
-            return hover_says_yes;
-        }
-        let Some((rect_x, rect_y, _w, rect_h)) = *self.panel_rect.borrow() else {
-            return hover_says_yes;
+        let on_chart = if let Some(v) = self.hover_test_pt.get() {
+            v
+        } else if self.hover_test.get() {
+            // Self-check: the test drives the hover state itself.
+            hover_says_yes
+        } else {
+            let Some((rect_x, rect_y, _w, rect_h)) = *self.panel_rect.borrow() else {
+                return hover_says_yes;
+            };
+            let m = NSEvent::mouseLocation();
+            view.read(cx).chart_rects().into_iter().any(|(x, y, w, h)| {
+                let left = rect_x + f64::from(x);
+                let top = rect_y + rect_h - f64::from(y);
+                m.x >= left && m.x <= left + f64::from(w) && m.y >= top - f64::from(h) && m.y <= top
+            })
         };
-        let m = NSEvent::mouseLocation();
-        let on_chart = view.read(cx).chart_rects().into_iter().any(|(x, y, w, h)| {
-            let left = rect_x + f64::from(x);
-            let top = rect_y + rect_h - f64::from(y);
-            m.x >= left && m.x <= left + f64::from(w) && m.y >= top - f64::from(h) && m.y <= top
-        });
         if hover_says_yes && !on_chart {
             view.update(cx, |p, cx| {
                 p.pointer_left_charts();
@@ -866,6 +873,10 @@ impl AppState {
 
     pub fn set_hover_test_in_hist(&self, on: bool) {
         self.hover_test_in_hist.set(on);
+    }
+
+    pub fn set_hover_test_pt(&self, on: Option<bool>) {
+        self.hover_test_pt.set(on);
     }
 }
 
