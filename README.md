@@ -32,6 +32,8 @@ scripts/build_app.sh --install      # …并复制到 /Applications
 用 `iconutil` 合成 `AppIcon.icns`;`build_app.sh` 每次打包都会自动调用,写进 `.app` 的 `Resources/`
 并在 `Info.plist` 登记 `CFBundleIconFile`。
 
+<img src="assets/AppIcon.png" width="128" alt="MacMonitoring 应用图标">
+
 换图只需替换母版:主图要正方形满幅(不要自带圆角/留白/文字),重新合成一次即可:
 
 ```bash
@@ -52,8 +54,20 @@ python3 scripts/icon/compose.py 主图.png /tmp/mask.png assets/AppIcon.png /tmp
 - **内存**:Pressure 条、App/Wired/Compressed/Cache、彩色堆叠条 + 图例、进程内存排行、Swap、Page In/Out
 - **磁盘**:系统盘容量条、R/W 曲线、进程磁盘 I/O 排行、各卷容量
 - **网络**:公网 IP + 国旗(ip-api.com,10 分钟刷新)、活动接口 + IPv4/IPv6、上行(红,向上)/下行(蓝,向下)镜像曲线 + 峰值、接口列表(每行右侧显示该接口的实时 ↑TX ↓RX,有流量的接口高亮)、进程网速排行(↑发送 ↓接收,来自 nettop 差值)
-- **传感器**:风扇 / CPU(平均 + 最热 4 个,可「Show all」)/ GPU / 内存 / 其它,整机与 CPU 功率
+- **传感器**:风扇 / CPU(平均 + 最热 4 个,可「显示全部」)/ GPU / 内存 / 其它,整机与 CPU 功率
 - **电池**:电量与状态、电量曲线、健康度、循环次数、电压/电流/功率/温度
+
+| CPU | 内存 |
+|:--:|:--:|
+| <img src="docs/screenshots/cpu.png" alt="CPU 面板"> | <img src="docs/screenshots/memory.png" alt="内存面板"> |
+
+| 磁盘 | 网络 |
+|:--:|:--:|
+| <img src="docs/screenshots/disk.png" alt="磁盘面板"> | <img src="docs/screenshots/network.png" alt="网络面板"> |
+
+| 传感器 | 电池 |
+|:--:|:--:|
+| <img src="docs/screenshots/sensors.png" alt="传感器面板"> | <img src="docs/screenshots/battery.png" alt="电池面板"> |
 
 图表为 canvas 自绘的平滑曲线(Argus 式),**鼠标悬停可查看历史**:光标处有竖线和各曲线上的
 圆点,旁边浮出读数框,显示该时刻(「N 秒前」)各系列的数值。
@@ -69,6 +83,8 @@ python3 scripts/icon/compose.py 主图.png /tmp/mask.png assets/AppIcon.png /tmp
 应用没运行的时间格留空(图上就是缺口,不连线),所以 24 小时/7 天/30 天图和 iStat 一样是密集的
 尖峰而不是平滑的平均曲线。大图不平滑绘制(NaN 处断开),孤立的一个采样画成从基线起的细柱。
 跨重启可回看,每档只保留自己窗口内的 600 格。
+
+<img src="docs/screenshots/history.png" alt="鼠标悬停在传感器面板(右)的 CPU 图表上,旁边弹出的大图历史窗口(左):Y 轴刻度、时间轴、1 小时 / 24 小时 / 7 天 / 30 天切换,图表区与小图上下对齐">
 
 ## 右键菜单与设置
 
@@ -225,6 +241,7 @@ MACMON_PROC_TEST=1 cargo run       # 两次采样(间隔 2 秒)打印 CPU 最高
 
 ```
 assets/AppIcon.png     # 应用图标母版(1024:824 圆角方块 + 投影),make_icon.sh 据此生成 icns
+docs/screenshots/     # README 用的界面截图(六个面板 + 历史大图窗口)
 scripts/
 ├── build_app.sh       # 打包 .app(含图标);--install 装到 /Applications
 ├── make_icon.sh       # 母版 → AppIcon.icns(sips + iconutil)
