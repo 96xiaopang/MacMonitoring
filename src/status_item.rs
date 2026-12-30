@@ -70,14 +70,11 @@ define_class!(
                 if right {
                     // Screen coordinates (AppKit, origin bottom-left): the menu
                     // is popped up with no view, so its location is screen-based.
-                    // The item window's bottom-left corner, so the menu opens
-                    // flush under the icon with matching left edges.
+                    // Under the pointer, like any right-click menu: x is where
+                    // the click landed, y the bottom edge of the menu bar.
                     let p = ev.locationInWindow();
                     let (x, y) = match ev.window(mtm) {
-                        Some(w) => {
-                            let f = w.frame();
-                            (f.origin.x, f.origin.y)
-                        }
+                        Some(w) => (w.convertPointToScreen(p).x, w.frame().origin.y),
                         None => (p.x, p.y),
                     };
                     if std::env::var("MACMON_DEBUG").is_ok() {
