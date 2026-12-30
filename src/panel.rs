@@ -85,6 +85,8 @@ pub(crate) struct Palette {
     pub(crate) tip: Hsla,
     /// Opaque window background (the settings window).
     pub(crate) window_bg: Hsla,
+    /// Foreground on an accent-coloured control (switch knob, selected chip).
+    pub(crate) on_accent: Hsla,
 }
 
 fn rgba(hex: u32) -> Hsla {
@@ -116,6 +118,7 @@ impl Palette {
                 icon_on: rgb(0xffffff),
                 tip: rgba(0x2c2c30f2),
                 window_bg: rgb(0x1c1c1e),
+                on_accent: rgb(0xffffff),
             }
         } else {
             Self {
@@ -136,6 +139,7 @@ impl Palette {
                 icon_on: rgb(0xffffff),
                 tip: rgba(0xfafafaf7),
                 window_bg: rgb(0xf5f5f7),
+                on_accent: rgb(0xffffff),
             }
         }
     }

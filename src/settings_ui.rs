@@ -31,8 +31,8 @@ impl Render for SettingsView {
         let s = self.store.get();
         let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
         let pal = Palette::for_appearance(dark);
-        let (text, dim, title_c, divider, track, on, bg, red) = (
-            pal.text, pal.dim, pal.title, pal.divider, pal.track, pal.blue, pal.window_bg, pal.red,
+        let (text, dim, title_c, divider, track, on, bg, red, on_accent) = (
+            pal.text, pal.dim, pal.title, pal.divider, pal.track, pal.blue, pal.window_bg, pal.red, pal.on_accent,
         );
 
         // Section header with a hairline above, like System Settings.
@@ -86,7 +86,7 @@ impl Render for SettingsView {
                         .child(div().text_size(px(13.0)).text_color(text).child(label.to_string()))
                         .when(!hint.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(dim).child(hint.to_string()))),
                 )
-                .child(switch(value, on, track))
+                .child(switch(value, on, track, pal.on_accent))
         };
 
         let interval_row = |cx: &mut Context<Self>| {
@@ -105,7 +105,7 @@ impl Render for SettingsView {
                             .px(px(8.0)).py(px(2.0)).rounded(px(4.0))
                             .text_size(px(11.5))
                             .cursor_pointer()
-                            .text_color(if selected { Hsla::from(rgb(0xffffff)) } else { dim })
+                            .text_color(if selected { on_accent } else { dim })
                             .bg(if selected { on } else { track })
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.store.update(|s| s.interval = v);
@@ -173,7 +173,7 @@ impl Render for SettingsView {
     }
 }
 
-fn switch(on: bool, color: Hsla, track: Hsla) -> impl IntoElement {
+fn switch(on: bool, color: Hsla, track: Hsla, knob: Hsla) -> impl IntoElement {
     div()
         .w(px(36.0))
         .h(px(20.0))
@@ -186,7 +186,7 @@ fn switch(on: bool, color: Hsla, track: Hsla) -> impl IntoElement {
             div()
                 .size(px(16.0))
                 .rounded(px(8.0))
-                .bg(rgb(0xffffff))
+                .bg(knob)
                 .when(on, |d| d.ml_auto()),
         )
 }
