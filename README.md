@@ -101,6 +101,8 @@ scripts/build_app.sh --install      # …并复制到 /Applications
   推迟一轮(`dispatch_get_main_queue` 是 C 宏,自己声明 extern 会链接失败),ObjC 对象以裸指针跨闭包传递;
 - `popUpMenuPositioningItem:atLocation:inView:` 传 `view = nil` 时 location 是 **AppKit 屏幕坐标**
   (原点在主屏左下),传窗口内坐标会弹到别处或直接返回 NO;
+- 状态项菜单的摆法实测(macOS 15):系统 `statusItem.menu` 把菜单左边缘放在状态项窗口左边缘再左 15pt(与鼠标点哪无关);
+  经典 `popUpContextMenu:withEvent:forView:` 则是菜单左上角在鼠标点下的位置。本应用按 QQ 的样子:菜单从图标可见内容的右边缘开始;
 - `class!(SMAppService)` 在没链接 ServiceManagement.framework 时会 panic,`#[link(name = "ServiceManagement", kind = "framework")]`;
 
 - `sysctl("vm.loadavg")` 的 `struct loadavg` 是 **5 个 int + long fscale**(不是 3+int),
