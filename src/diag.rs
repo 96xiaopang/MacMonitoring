@@ -110,6 +110,32 @@ pub fn maybe_start(cx: &mut App, state: &Rc<AppState>) {
         .detach();
     }
 
+    // MACMON_MENU_ACTION=settings|toggle:mem|quit: the path a menu item
+    // click takes (request queue → poll task → handler) without the menu.
+    if let Ok(a) = std::env::var("MACMON_MENU_ACTION") {
+        let state = state.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let req = match a.as_str() {
+                "settings" => crate::app::MenuRequest::Settings,
+                "quit" => crate::app::MenuRequest::Quit,
+                other => {
+                    let kind = match other.trim_start_matches("toggle:") {
+                        "net" => crate::status_item::ItemKind::Net,
+                        "temp" => crate::status_item::ItemKind::Temp,
+                        "cpu" => crate::status_item::ItemKind::Cpu,
+                        "mem" => crate::status_item::ItemKind::Mem,
+                        "disk" => crate::status_item::ItemKind::Disk,
+                        _ => crate::status_item::ItemKind::Battery,
+                    };
+                    crate::app::MenuRequest::Toggle(kind)
+                }
+            };
+            let _ = cx.update(|_cx| state.queue_menu(req));
+        })
+        .detach();
+    }
+
     if std::env::var("MACMON_HOVER_TEST").is_ok() {
         start_hover_test(cx, state.clone());
     }

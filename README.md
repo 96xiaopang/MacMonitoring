@@ -180,6 +180,7 @@ MACMON_DEBUG=1 cargo run           # SMC/系统调用失败时打印错误码 + 
 MACMON_OPEN=net cargo run          # 启动 2 秒后自动打开指定面板(cpu/mem/disk/net/sensors/battery)
 MACMON_FORCE_MOUSE=1 cargo run     # 面板定位强制使用鼠标位置(调试 Bartender 场景)
 MACMON_MENU=1 cargo run            # 启动 2 秒后自动弹出网络图标的右键菜单(MACMON_MENU_CANCEL=秒数 自动收起)
+MACMON_MENU_ACTION=settings cargo run   # 不走菜单,直接把一个菜单请求入队(settings / toggle:mem / quit)
 MACMON_LOGIN_TEST=1 cargo run      # 注册→查询→注销 开机自启,打印结果后退出
 MACMON_HOVER_TEST=1 MACMON_OPEN=net cargo run   # 大图窗口开/关/重开 9 步自检,打印 VERDICT 后退出
 MACMON_BATTERY_TEST=150 cargo run  # 连续读 150 次电池(单独读 + 完整采样),统计空读数后退出

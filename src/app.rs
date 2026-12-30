@@ -51,8 +51,8 @@ struct OpenHistory {
 /// A request from the (modal) context menu. Menu actions run inside AppKit's
 /// tracking loop, outside any gpui update, so they only enqueue; the poll
 /// task drains the queue inside `App::update`.
-#[derive(Clone, Copy)]
-enum MenuRequest {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MenuRequest {
     Toggle(ItemKind),
     Settings,
     Quit,
@@ -345,7 +345,7 @@ impl AppState {
 
     // ----- context menu -----
 
-    fn queue_menu(&self, req: MenuRequest) {
+    pub(crate) fn queue_menu(&self, req: MenuRequest) {
         self.menu_requests.borrow_mut().push(req);
         self.kick_poll();
     }
@@ -467,6 +467,9 @@ impl AppState {
     /// Run requests queued by the modal context menu.
     fn drain_menu_requests(self: &Rc<Self>, cx: &mut App) {
         let reqs: Vec<MenuRequest> = std::mem::take(&mut *self.menu_requests.borrow_mut());
+        if std::env::var("MACMON_DEBUG").is_ok() && !reqs.is_empty() {
+            eprintln!("menu requests: {reqs:?}");
+        }
         for r in reqs {
             match r {
                 MenuRequest::Toggle(kind) => self.toggle_item_visibility(cx, kind),
@@ -887,6 +890,9 @@ define_class!(
         #[unsafe(method(toggleItem:))]
         fn toggle_item(&self, sender: *mut objc2::runtime::AnyObject) {
             let tag: NSInteger = unsafe { msg_send![sender, tag] };
+            if std::env::var("MACMON_DEBUG").is_ok() {
+                eprintln!("menu action toggleItem tag={tag}");
+            }
             let kind = match tag {
                 0 => ItemKind::Net,
                 1 => ItemKind::Temp,
@@ -899,6 +905,9 @@ define_class!(
         }
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: *mut objc2::runtime::AnyObject) {
+            if std::env::var("MACMON_DEBUG").is_ok() {
+                eprintln!("menu action openSettings");
+            }
             self.ivars().state.queue_menu(MenuRequest::Settings);
         }
         #[unsafe(method(quit:))]
