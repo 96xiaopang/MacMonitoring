@@ -18,8 +18,9 @@ iStat Menus 风格的 macOS 菜单栏系统监控,Rust + [gpui-kit](https://gith
 已编译版本见 [Releases](https://github.com/96xiaopang/MacMonitoring/releases):下载
 `MacMonitoring-<版本>-macos-arm64.dmg`(Apple Silicon)或 `MacMonitoring-<版本>-macos-x86_64.dmg`(Intel),
 打开后把 `MacMonitoring.app` 拖进「Applications」。应用是 ad-hoc 签名
-(没有 Apple 开发者证书),从网上下载后首次打开 macOS 会拦一次:在「系统设置 → 隐私与安全性」里点「仍要打开」,
-或执行 `xattr -dr com.apple.quarantine /Applications/MacMonitoring.app`。
+(没有 Apple 开发者证书),首次打开前在终端执行一次
+`xattr -dr com.apple.quarantine /Applications/MacMonitoring.app` 去掉隔离标记;或者双击被拦下后,
+在「系统设置 → 隐私与安全性」里点「仍要打开」。
 
 从源码:
 
@@ -70,8 +71,8 @@ git tag -a v0.0.1 -m "MacMonitoring 0.0.1" && git push origin v0.0.1
 组装 `.app` → `plutil -lint` 与 `codesign --verify --deep --strict` → 把 `.app` 连同指向 `/Applications` 的链接
 放进暂存目录,`hdiutil create -format UDZO` 做成 `.dmg`(另附同名 `.zip` 供手动解压)→ 挂载后核对架构、
 签名与链接 → 生成 SHA-256。签名是 ad-hoc 的(免费,不需要开发者账号):指南要求面向公众分发时使用
-Developer ID 签名并公证,那需要 Apple Developer Program($99/年),所以用户首次打开要在
-「系统设置 → 隐私与安全性」点「仍要打开」。
+Developer ID 签名并公证,那需要 Apple Developer Program($99/年),所以用户首次打开前要执行一次
+`xattr -dr com.apple.quarantine`(或在「系统设置 → 隐私与安全性」里点「仍要打开」)。
 
 版本号只写在 `Cargo.toml` 里,`Info.plist` 从它读取;发行说明正文在 `scripts/release_notes.sh`。
 
