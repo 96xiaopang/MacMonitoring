@@ -462,18 +462,20 @@ fn render_net(s: &crate::sensors::Sample) -> Retained<NSImage> {
         NSBezierPath::setDefaultLineWidth(1.5);
         NSBezierPath::setDefaultLineCapStyle(NSLineCapStyle::Round);
         NSBezierPath::setDefaultLineJoinStyle(NSLineJoinStyle::Round);
-        let cx = pad + arrow_w / 2.0;
-        let (hw, hh) = (2.4f64, 3.4f64); // head half-width / height
-        // Up arrow: tip at the top, shaft down to the middle.
-        let tip = NSPoint::new(cx, 1.5);
-        NSBezierPath::strokeLineFromPoint_toPoint(tip, NSPoint::new(cx, h / 2.0 - 1.0));
-        NSBezierPath::strokeLineFromPoint_toPoint(NSPoint::new(cx - hw, tip.y + hh), tip);
-        NSBezierPath::strokeLineFromPoint_toPoint(tip, NSPoint::new(cx + hw, tip.y + hh));
-        // Down arrow: tip at the bottom, shaft up to the middle.
-        let tip = NSPoint::new(cx, h - 1.5);
-        NSBezierPath::strokeLineFromPoint_toPoint(NSPoint::new(cx, h / 2.0 + 1.0), tip);
-        NSBezierPath::strokeLineFromPoint_toPoint(NSPoint::new(cx - hw, tip.y - hh), tip);
-        NSBezierPath::strokeLineFromPoint_toPoint(tip, NSPoint::new(cx + hw, tip.y - hh));
+        // iStat-style diagonal arrows, pointing opposite ways: ↗ sent (top
+        // line), ↙ received (bottom line) — a shaft with a right-angle head,
+        // each in its own 11pt line box.
+        let head = 3.6f64;
+        let (x0, x1) = (pad + 0.5, pad + arrow_w - 0.5);
+        // (shaft start, tip, head x sign, head y sign): the head's strokes
+        // run from the tip along x and y in the given directions.
+        let arrow = |from: NSPoint, tip: NSPoint, hx: f64, hy: f64| {
+            NSBezierPath::strokeLineFromPoint_toPoint(from, tip);
+            NSBezierPath::strokeLineFromPoint_toPoint(tip, NSPoint::new(tip.x + hx * head, tip.y));
+            NSBezierPath::strokeLineFromPoint_toPoint(tip, NSPoint::new(tip.x, tip.y + hy * head));
+        };
+        arrow(NSPoint::new(x0, line_h - 2.5), NSPoint::new(x1, 1.5), -1.0, 1.0);
+        arrow(NSPoint::new(x1, line_h + 2.5), NSPoint::new(x0, h - 1.5), 1.0, -1.0);
         // Rates, right-aligned after the glyph.
         let right = dst.size.width - pad;
         let top = NSRect::new(NSPoint::new(right - w_up, 0.0), NSSize::new(w_up, line_h));

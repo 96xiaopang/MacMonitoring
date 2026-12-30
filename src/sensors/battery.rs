@@ -22,7 +22,7 @@ pub struct BatteryInfo {
     pub amps: f32,
     /// Battery temperature in °C.
     pub temperature: f32,
-    /// Estimated minutes remaining (iStat-style), None on AC.
+    /// Estimated minutes until full (on AC, charging) or empty (on battery).
     pub minutes: Option<u32>,
 }
 
@@ -95,13 +95,10 @@ impl BatteryReader {
             info.amps = amps as f32;
             info.watts = (volts * amps / 1.0e9) as f32; // mV*mA = µW → W
             info.temperature = (d.number("Temperature").unwrap_or(0.0) / 100.0) as f32;
+            // Minutes until full (charging) or empty (discharging);
             // 65535 is the battery's "still calculating" sentinel.
-            info.minutes = if !info.ac_attached {
-                let t = d.number("TimeRemaining").unwrap_or(0.0);
-                (t > 0.0 && t < 60000.0).then_some(t as u32)
-            } else {
-                None
-            };
+            let t = d.number("TimeRemaining").unwrap_or(0.0);
+            info.minutes = (t > 0.0 && t < 60000.0).then_some(t as u32);
         }
         info
     }

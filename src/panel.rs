@@ -1883,7 +1883,15 @@ impl Panel {
                     .h(px(20.0))
                     .text_size(px(12.0))
                     .child(div().child("剩余时间"))
-                    .child(div().child(if b.ac_attached { "—".to_string() } else { b.minutes.map(fmt_minutes).unwrap_or_else(|| "计算中".into()) })),
+                    .child(div().child(if b.ac_attached && b.fully_charged {
+                        "已充满".to_string()
+                    } else if b.ac_attached && !b.charging {
+                        "未在充电".to_string()
+                    } else if b.charging {
+                        b.minutes.map(|m| format!("{} 充满", fmt_minutes(m))).unwrap_or_else(|| "计算中".into())
+                    } else {
+                        b.minutes.map(fmt_minutes).unwrap_or_else(|| "计算中".into())
+                    })),
             )
             .child(divider(pal))
             .child(title("健康", pal))
