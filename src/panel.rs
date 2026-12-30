@@ -587,6 +587,7 @@ fn chart<C: Render + HoverHost + 'static>(
     hover: &HoverCell,
     cx: &mut Context<C>,
     step: u64,
+    smooth_curve: bool,
 ) -> Stateful<Div> {
     let (bg, grid, dim) = (pal.chart_bg, pal.grid, pal.dim);
     let colors: Vec<(Hsla, Option<Hsla>)> = traces.iter().map(|t| (t.fill, t.line)).collect();
@@ -616,9 +617,10 @@ fn chart<C: Render + HoverHost + 'static>(
                     .iter()
                     .filter_map(|t| {
                         let label = t.label?;
-                        let v = *t.series.get(idx).unwrap_or(&0.0);
+                        let v = t.series.get(idx).copied().unwrap_or(f32::NAN);
                         let c = t.line.unwrap_or(t.fill);
-                        Some((c, label.to_string(), fmt(v)))
+                        let text = if v.is_finite() { fmt(v) } else { "—".to_string() };
+                        Some((c, label.to_string(), text))
                     })
                     .collect();
                 (!rows.is_empty()).then(|| (age, rows, st.x, st.x > w * 0.55))
@@ -660,25 +662,64 @@ fn chart<C: Render + HoverHost + 'static>(
                     yy.clamp(top_y, bot_y)
                 };
                 let base = bounds.origin.y + h * t.baseline;
-                let top: Vec<Point<Pixels>> = (0..n).map(|i| point(x(i), y(t.series[i]))).collect();
-                let smooth_top = smooth(&top);
-                let mut pb = PathBuilder::fill();
-                if let Some(first) = smooth_top.first() {
-                    pb.move_to(point(first.x, base));
-                    for p in &smooth_top {
-                        pb.line_to(*p);
+                // Non-finite values are holes (a history slot where the app
+                // wasn't running): each run of finite points is drawn on its
+                // own, so nothing is connected across a gap. A lone sample is
+                // a hairline bar from the baseline, like iStat's old graphs.
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                let mut start: Option<usize> = None;
+                for i in 0..n {
+                    match (t.series[i].is_finite(), start) {
+                        (true, None) => start = Some(i),
+                        (false, Some(s0)) => {
+                            runs.push((s0, i));
+                            start = None;
+                        }
+                        _ => {}
                     }
-                    pb.line_to(point(x(n - 1), base));
-                    pb.close();
                 }
-                let area = pb.build().ok();
-                let stroke = t.line.map(|_| {
-                    let mut pb = PathBuilder::stroke(px(2.0));
-                    for (i, p) in smooth_top.iter().enumerate() {
-                        if i == 0 { pb.move_to(*p) } else { pb.line_to(*p) }
+                if let Some(s0) = start {
+                    runs.push((s0, n));
+                }
+                let mut pb_fill = PathBuilder::fill();
+                let mut pb_stroke = PathBuilder::stroke(px(2.0));
+                let (mut has_fill, mut has_stroke) = (false, false);
+                for (a, b) in runs {
+                    let pts: Vec<Point<Pixels>> =
+                        (a..b).map(|i| point(x(i), y(t.series[i]))).collect();
+                    if pts.len() == 1 {
+                        let q = pts[0];
+                        let half = px(1.0);
+                        pb_fill.move_to(point(q.x - half, q.y));
+                        pb_fill.line_to(point(q.x + half, q.y));
+                        pb_fill.line_to(point(q.x + half, base));
+                        pb_fill.line_to(point(q.x - half, base));
+                        pb_fill.close();
+                        has_fill = true;
+                        if t.line.is_some() {
+                            pb_stroke.move_to(q);
+                            pb_stroke.line_to(point(q.x, base));
+                            has_stroke = true;
+                        }
+                        continue;
                     }
-                    pb.build().ok()
-                }).flatten();
+                    let curve = if smooth_curve { smooth(&pts) } else { pts };
+                    pb_fill.move_to(point(curve[0].x, base));
+                    for p in &curve {
+                        pb_fill.line_to(*p);
+                    }
+                    pb_fill.line_to(point(curve[curve.len() - 1].x, base));
+                    pb_fill.close();
+                    has_fill = true;
+                    if t.line.is_some() {
+                        for (i, p) in curve.iter().enumerate() {
+                            if i == 0 { pb_stroke.move_to(*p) } else { pb_stroke.line_to(*p) }
+                        }
+                        has_stroke = true;
+                    }
+                }
+                let area = has_fill.then(|| pb_fill.build().ok()).flatten();
+                let stroke = has_stroke.then(|| pb_stroke.build().ok()).flatten();
                 built.push((area, stroke, Some(Box::new(y)), t.series.clone(), t.line.unwrap_or(t.fill)));
             }
             built
@@ -729,7 +770,9 @@ fn chart<C: Render + HoverHost + 'static>(
                 }
                 if let (Some(idx), Some(yf)) = (cursor_idx, yf.as_deref()) {
                     if let Some(&v) = series.get(idx) {
-                        dots.push((yf(v), dot_color));
+                        if v.is_finite() {
+                            dots.push((yf(v), dot_color));
+                        }
                     }
                 }
             }
@@ -1009,10 +1052,17 @@ pub const HISTORY_PLOT_TOP: f32 = 10.0 + 23.0 + 6.0;
 
 impl HistoryWindow {
     pub fn new(kind: ChartKind, history: Arc<Mutex<History>>) -> Self {
+        // MACMON_RANGE=24h|7d|30d: open on another tab (self-check/screenshots).
+        let range = match std::env::var("MACMON_RANGE").ok().as_deref() {
+            Some("24h") => TimeRange::H24,
+            Some("7d") => TimeRange::D7,
+            Some("30d") => TimeRange::D30,
+            _ => TimeRange::H1,
+        };
         Self {
             kind,
             history,
-            range: TimeRange::H1,
+            range,
             hover: Rc::new(std::cell::RefCell::new(ChartHover { key: "big".into(), ..Default::default() })),
         }
     }
@@ -1108,7 +1158,7 @@ impl Render for HistoryWindow {
                             .text_align(TextAlign::Right)
                             .children(y_labels.into_iter().map(|l| div().child(l))),
                     )
-                    .child(div().flex_1().h_full().child(chart("big", traces, 230.0, &pal, true, fmt, &self.hover, cx, step))),
+                    .child(div().flex_1().h_full().child(chart("big", traces, 230.0, &pal, true, fmt, &self.hover, cx, step, false))),
             )
             // X axis.
             .child(
@@ -1292,6 +1342,7 @@ impl Panel {
                 &self.hover,
                 cx,
                 2,
+                true,
             )));
 
         let mut cores = div().flex().gap(px(3.0));
@@ -1359,6 +1410,7 @@ impl Panel {
                 &self.hover,
                 cx,
                 2,
+                true,
             )))
             .child(row("1 分钟", &format!("{:.2}", s.loadavg[0]), pal).id("la1"))
             .child(row("5 分钟", &format!("{:.2}", s.loadavg[1]), pal).id("la5"))
@@ -1439,6 +1491,7 @@ impl Panel {
                 &self.hover,
                 cx,
                 2,
+                true,
             )))
     }
 
@@ -1503,6 +1556,7 @@ impl Panel {
                 &self.hover,
                 cx,
                 2,
+                true,
             )))
             .child(
                 div()
@@ -1614,6 +1668,7 @@ impl Panel {
                 &self.hover,
                 cx,
                 2,
+                true,
             )))
             .child(
                 div()
@@ -1778,6 +1833,7 @@ impl Panel {
                         &self.hover,
                 cx,
                         2,
+                true,
                     )));
                 }
             }
@@ -1914,6 +1970,7 @@ impl Panel {
                 &self.hover,
                 cx,
                 2,
+                true,
             )))
             .child(
                 div()
@@ -1972,6 +2029,7 @@ impl Panel {
                 &self.hover,
                 cx,
                 2,
+                true,
             )))
             .child(row("电压", &format!("{:.3} V", b.volts), pal).id("b-v"))
             .child(row("电流", &format!("{:.3} A", b.amps / 1000.0), pal).id("b-a"))

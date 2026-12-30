@@ -141,31 +141,25 @@ pub struct History {
 
     // ----- long term (SQLite) -----
     db: Option<Connection>,
-    /// 1-minute buckets, ~26 h.
-    pub min1: VecDeque<MetricRow>,
-    /// 10-minute buckets, ~26 h.
-    pub min10: VecDeque<MetricRow>,
-    /// 1-hour buckets, ~31 days.
-    pub hour1: VecDeque<MetricRow>,
-    /// Current 1-minute accumulator: sum / max per column, and the number
-    /// of samples that had a value for it (a minute holds however many
-    /// ticks fit — not 30 — and a slow sensor may be unknown for a sample).
-    agg_sum: [f64; COLS],
-    agg_max: [f32; COLS],
-    agg_n: [u32; COLS],
-    cur_minute: i64,
-    cur10: Vec<MetricRow>,
-    cur60: Vec<MetricRow>,
+    /// iStat-style slot tables: one instantaneous sample per time slot of
+    /// each range's grid (index = `range_index`), at most 600 rows per range.
+    slots: [VecDeque<MetricRow>; RANGES.len()],
 }
 
-const MIN1_CAP: usize = 1560; // ~26 h
-const MIN10_CAP: usize = 160; // ~26 h
-const HOUR_CAP: usize = 760; // ~31 d
-const TABLES: [(&str, i64, &str); 3] = [
-    ("samples_min", 26 * 3600, "min1"),
-    ("samples_10m", 26 * 3600, "min10"),
-    ("samples_1h", 31 * 86400, "hour1"),
+/// The four long-term ranges, the way iStat Menus stores them: a fixed grid
+/// of ~600 instantaneous samples per range (not bucket averages). Empty
+/// slots — times the app wasn't running — stay empty and show as gaps.
+/// (range, table, slot seconds, slots, retention seconds)
+const RANGES: [(TimeRange, &str, i64, usize, i64); 4] = [
+    (TimeRange::H1, "hist_1h", 6, 600, 3600),
+    (TimeRange::H24, "hist_24h", 144, 600, 86400),
+    (TimeRange::D7, "hist_7d", 1008, 600, 7 * 86400),
+    (TimeRange::D30, "hist_30d", 4320, 600, 30 * 86400),
 ];
+
+fn range_index(range: TimeRange) -> Option<usize> {
+    RANGES.iter().position(|(r, ..)| *r == range)
+}
 
 fn now_epoch() -> i64 {
     SystemTime::now()
@@ -194,7 +188,7 @@ impl History {
             return;
         };
         let cols = COL_NAMES.join(" REAL NOT NULL DEFAULT 0, ");
-        for (table, _, _) in TABLES {
+        for (_, table, ..) in RANGES {
             if let Err(e) = conn.execute(
                 &format!("CREATE TABLE IF NOT EXISTS {table} (t INTEGER PRIMARY KEY, {cols} REAL NOT NULL DEFAULT 0)"),
                 [],
@@ -202,115 +196,65 @@ impl History {
                 eprintln!("history: create {table}: {e}");
             }
         }
+        // The earlier averaged-bucket tables are superseded by the slot
+        // tables (they held minute/10-min/hour averages, not samples).
+        let _ = conn.execute_batch(
+            "DROP TABLE IF EXISTS samples_min; DROP TABLE IF EXISTS samples_10m; DROP TABLE IF EXISTS samples_1h;",
+        );
         let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
         self.db = Some(conn);
         self.read_back();
     }
 
-    /// Load persisted buckets and drop everything past the retention window.
+    /// Load the persisted slot rows of every range and drop what is past
+    /// its retention window.
     fn read_back(&mut self) {
         let Some(conn) = &self.db else { return };
         let now = now_epoch();
-        for (table, window, target) in TABLES {
-            let cutoff = now - window;
-            let sql = format!("SELECT t, {cols} FROM {table} WHERE t > {cutoff} ORDER BY t", cols = COL_NAMES.join(", "));
+        for (idx, (_, table, slot, slots, retain)) in RANGES.iter().enumerate() {
+            let cutoff = now - *retain;
+            let sql = format!(
+                "SELECT t, {cols} FROM {table} WHERE t > {cutoff} ORDER BY t",
+                cols = COL_NAMES.join(", ")
+            );
             let Ok(mut stmt) = conn.prepare(&sql) else { continue };
             let rows = stmt.query_map([], |r| {
                 let t: i64 = r.get(0)?;
                 let mut c = [0f32; COLS];
                 for (i, v) in c.iter_mut().enumerate() {
-                    *v = r.get::<_, f64>(i + 1).unwrap_or(0.0) as f32;
+                    // -1 is the "no reading" sentinel (no metric is negative).
+                    let x = r.get::<_, f64>(i + 1).unwrap_or(-1.0) as f32;
+                    *v = if x < 0.0 { f32::NAN } else { x };
                 }
                 Ok(MetricRow::from_cols(t, &c))
             });
             if let Ok(rows) = rows {
-                let dst = match target {
-                    "min1" => &mut self.min1,
-                    "min10" => &mut self.min10,
-                    _ => &mut self.hour1,
-                };
+                let dst = &mut self.slots[idx];
                 for row in rows.flatten() {
                     dst.push_back(row);
                 }
+                while dst.len() > *slots {
+                    dst.pop_front();
+                }
             }
-            // Trim rows past retention from the DB itself.
             let _ = conn.execute(&format!("DELETE FROM {table} WHERE t <= {cutoff}"), []);
+            let _ = slot;
         }
-        let (a, b, c) = (self.min1.len(), self.min10.len(), self.hour1.len());
-        eprintln!("history: read back min1={a} min10={b} hour1={c}");
+        let lens: Vec<usize> = self.slots.iter().map(|d| d.len()).collect();
+        eprintln!("history: read back {lens:?} (1h/24h/7d/30d)");
     }
 
     fn insert_row(&self, table: &str, row: &MetricRow) {
         let Some(conn) = &self.db else { return };
         let placeholders = COL_NAMES.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!("INSERT OR REPLACE INTO {table} (t, {cols}) VALUES (?, {placeholders})", cols = COL_NAMES.join(", "));
-        let c = row.cols();
+        // NaN (no reading for a slow column) is stored as -1.
+        let c = row.cols().map(|v| if v.is_finite() { v as f64 } else { -1.0 });
         let params: Vec<&dyn rusqlite::ToSql> = std::iter::once(&row.t as &dyn rusqlite::ToSql)
             .chain(c.iter().map(|v| v as &dyn rusqlite::ToSql))
             .collect();
         if let Err(e) = conn.execute(&sql, params.as_slice()) {
             eprintln!("history: insert {table}: {e}");
-        }
-    }
-
-    /// Sample count per bucket that just closed, aggregated into a row.
-    fn aggregate(rows: &[MetricRow]) -> MetricRow {
-        let mut c = [0f32; COLS];
-        if rows.is_empty() {
-            return MetricRow::default();
-        }
-        let t = rows.first().map(|r| r.t).unwrap_or(0);
-        let n = rows.len() as f32;
-        for r in rows {
-            for (i, v) in r.cols().iter().enumerate() {
-                c[i] += v;
-            }
-        }
-        for v in &mut c {
-            *v /= n;
-        }
-        MetricRow::from_cols(t, &c)
-    }
-
-    fn push_bucket(&mut self, row: MetricRow) {
-        let now = now_epoch();
-        // 1-minute table.
-        self.min1.push_back(row);
-        while self.min1.len() > MIN1_CAP || self.min1.front().is_some_and(|r| now - r.t > 26 * 3600) {
-            self.min1.pop_front();
-        }
-        self.insert_row("samples_min", &row);
-        // 10-minute table: close the bucket once it spans >= 10 min (time-
-        // driven, so restart gaps can't stall it the way a fixed `t % 600`
-        // boundary check did).
-        self.cur10.push(row);
-        let first10 = self.cur10.first().map(|r| r.t).unwrap_or(row.t);
-        if now - first10 >= 600 {
-            let mut agg = Self::aggregate(&self.cur10);
-            agg.t = first10;
-            self.cur10.clear();
-            self.min10.push_back(agg);
-            while self.min10.len() > MIN10_CAP
-                || self.min10.front().is_some_and(|r| now - r.t > 26 * 3600)
-            {
-                self.min10.pop_front();
-            }
-            self.insert_row("samples_10m", &agg);
-        }
-        // 1-hour table, same time-driven closing.
-        self.cur60.push(row);
-        let first60 = self.cur60.first().map(|r| r.t).unwrap_or(row.t);
-        if now - first60 >= 3600 {
-            let mut agg = Self::aggregate(&self.cur60);
-            agg.t = first60;
-            self.cur60.clear();
-            self.hour1.push_back(agg);
-            while self.hour1.len() > HOUR_CAP
-                || self.hour1.front().is_some_and(|r| now - r.t > 31 * 86400)
-            {
-                self.hour1.pop_front();
-            }
-            self.insert_row("samples_1h", &agg);
         }
     }
 
@@ -354,12 +298,9 @@ impl History {
         }
         self.last = Some(s.clone());
 
-        // ----- long term accumulation -----
-        // `known[i]` = this sample has a value for column i. The slow sensors
-        // (temperature, power, fan) may have none yet — right after a fresh
-        // start, or if a read failed. Those samples are left out of that
-        // column's average instead of writing a fake 0 (which showed up as
-        // dips to 0 °C in the history charts).
+        // ----- long term: one instantaneous sample per slot of each range -----
+        // `known[i]` = this sample has a value for column i; unknown slow
+        // columns are stored as NaN (no reading yet / read failed), never 0.
         let mut v = [0f32; COLS];
         let mut known = [true; COLS];
         v[C_CPU] = (s.cpu.user + s.cpu.system) * 100.0;
@@ -384,36 +325,38 @@ impl History {
                 None => known[col] = false,
             }
         }
-        let minute = now_epoch() / 60;
-        if self.cur_minute == 0 {
-            self.cur_minute = minute;
-        }
-        // Close the minute before its first sample of the next one lands.
-        if minute != self.cur_minute {
-            let t = self.cur_minute * 60;
-            let mut c = [0f32; COLS];
-            let prev = self.min1.back().map(|r| r.cols());
-            for i in 0..COLS {
-                c[i] = if self.agg_n[i] > 0 {
-                    (self.agg_sum[i] / self.agg_n[i] as f64) as f32
-                } else {
-                    // Nothing measured for this column in the whole minute:
-                    // carry the previous bucket's value forward, not a 0.
-                    prev.map(|p| p[i]).unwrap_or(0.0)
-                };
+        for (i, k) in known.iter().enumerate() {
+            if !k {
+                v[i] = f32::NAN;
             }
-            let row = MetricRow::from_cols(t, &c);
-            self.agg_sum = [0.0; COLS];
-            self.agg_max = [0.0; COLS];
-            self.agg_n = [0; COLS];
-            self.cur_minute = minute;
-            self.push_bucket(row);
         }
-        for i in 0..COLS {
-            if known[i] {
-                self.agg_sum[i] += v[i] as f64;
-                self.agg_max[i] = self.agg_max[i].max(v[i]);
-                self.agg_n[i] += 1;
+        let now = now_epoch();
+        for (idx, (_, table, slot_secs, slots, _)) in RANGES.iter().enumerate() {
+            let t = (now / *slot_secs) * *slot_secs;
+            let row = MetricRow::from_cols(t, &v);
+            let (cur, new_slot) = {
+                let dq = &mut self.slots[idx];
+                let new_slot = dq.back().map(|r| r.t) != Some(t);
+                if new_slot {
+                    dq.push_back(row);
+                    while dq.len() > *slots {
+                        dq.pop_front();
+                    }
+                } else if let Some(back) = dq.back_mut() {
+                    // Same slot: the freshest sample of the slot replaces it.
+                    *back = row;
+                }
+                (dq.back().copied(), new_slot)
+            };
+            if let Some(row) = cur {
+                self.insert_row(table, &row);
+            }
+            if new_slot {
+                // Drop rows that fell out of the window from the DB too.
+                if let Some(conn) = &self.db {
+                    let oldest = t - *slot_secs * (*slots as i64 - 1);
+                    let _ = conn.execute(&format!("DELETE FROM {table} WHERE t < {oldest}"), []);
+                }
             }
         }
     }
@@ -449,39 +392,38 @@ impl TimeRange {
             TimeRange::D30 => "30 天",
         }
     }
-    /// Seconds between consecutive points of this range's series.
+    /// Seconds between consecutive points of this range's series (the
+    /// slot grid, as iStat stores it: 6 s / 144 s / 1008 s / 4320 s).
     pub fn step_secs(self) -> u64 {
         match self {
             TimeRange::Raw => 2,
-            TimeRange::H1 => 60,
-            TimeRange::H24 => 600,
-            TimeRange::D7 | TimeRange::D30 => 3600,
+            TimeRange::H1 => 6,
+            TimeRange::H24 => 144,
+            TimeRange::D7 => 1008,
+            TimeRange::D30 => 4320,
         }
     }
 }
 
 impl History {
-    fn rows(&self, range: TimeRange) -> Vec<MetricRow> {
-        let take_rev = |src: &VecDeque<MetricRow>, n: usize| -> Vec<MetricRow> {
-            let tail: Vec<MetricRow> = src.iter().rev().take(n).cloned().collect();
-            tail.into_iter().rev().collect()
-        };
-        match range {
-            TimeRange::Raw => Vec::new(),
-            TimeRange::H1 => take_rev(&self.min1, 60),
-            TimeRange::H24 => take_rev(&self.min10, 144),
-            TimeRange::D7 => take_rev(&self.hour1, 168),
-            TimeRange::D30 => self.hour1.iter().copied().collect(),
-        }
-    }
-
-    /// One series from the selected range; empty for Raw (callers use the raw
+    /// One series from the selected range: exactly `slots` points, one per
+    /// slot of the range's grid, ending at the current slot. Slots with no
+    /// sample are NaN (drawn as gaps). Empty for Raw (callers use the raw
     /// ring buffer there).
     pub fn range_series(&self, range: TimeRange, col: usize) -> Vec<f32> {
-        self.rows(range)
-            .iter()
-            .map(|r| r.cols()[col])
-            .collect()
+        let Some(idx) = range_index(range) else { return Vec::new() };
+        let (_, _, slot_secs, slots, _) = RANGES[idx];
+        let now = now_epoch();
+        let end = now / slot_secs;
+        let start = end - (slots as i64 - 1);
+        let mut out = vec![f32::NAN; slots];
+        for r in &self.slots[idx] {
+            let s = r.t / slot_secs;
+            if s >= start && s <= end {
+                out[(s - start) as usize] = r.cols()[col];
+            }
+        }
+        out
     }
 
     /// Peak of one column within the range (falls back to the raw series' peak).
@@ -489,9 +431,9 @@ impl History {
         if range == TimeRange::Raw {
             return raw_max;
         }
-        self.rows(range)
-            .iter()
-            .map(|r| r.cols()[col])
+        self.range_series(range, col)
+            .into_iter()
+            .filter(|v| v.is_finite())
             .fold(0.0, f32::max)
     }
 }

@@ -47,10 +47,12 @@ scripts/build_app.sh --install      # …并复制到 /Applications
 切换;在大图里移动鼠标可查看每个时刻的数值;鼠标从大图移到小图上它保持不动,移到别处或切换
 到其他应用则关闭,再回到图表上会重新打开。开/关的判定不依赖鼠标进出的事件,而是每 120ms 用
 `NSEvent.mouseLocation` 对照小图表区域和大窗口 frame 两个矩形(macOS 悬停弹窗的标准兜底做法),
-所以即使某个 mouse-exit 事件没送到、小图还显示着读数,移开也会关。面板内的小图始终是实时数据。数据按 iStat Menus
-同样的方式持久化到 SQLite(`~/Library/Application Support/MacMonitoring/history.db`):
-每分钟聚合一行,再降采样为 10 分钟(24 小时图)和 1 小时(7 天/30 天图)两档,跨重启可回看,
-超过 31 天自动清理。
+所以即使某个 mouse-exit 事件没送到、小图还显示着读数,移开也会关。面板内的小图始终是实时数据。历史数据按 iStat Menus 实测出来的方式存(`~/Library/Application Support/MacMonitoring/history.db`):
+**四档各一张表、固定约 600 个点、每个点是该时段内的一次真实采样(瞬时值,不是平均值)**——
+`hist_1h` 每 6 秒一格、`hist_24h` 每 144 秒、`hist_7d` 每 1008 秒、`hist_30d` 每 4320 秒;
+应用没运行的时间格留空(图上就是缺口,不连线),所以 24 小时/7 天/30 天图和 iStat 一样是密集的
+尖峰而不是平滑的平均曲线。大图不平滑绘制(NaN 处断开),孤立的一个采样画成从基线起的细柱。
+跨重启可回看,每档只保留自己窗口内的 600 格。
 
 ## 右键菜单与设置
 
@@ -129,6 +131,9 @@ scripts/build_app.sh --install      # …并复制到 /Applications
   (Intel 上 tick = ns 所以没人发现)。直接当纳秒/微秒用会把进程 CPU% 放大几十倍;要用 `mach_timebase_info` 换算;
 - 空闲时不要做只有面板才需要的事:`nettop` 子进程(每进程网速)只在网络面板打开时跑,全进程扫描只在列进程的面板打开时跑,
   进程名按 pid 缓存(`proc_pidpath` 是一次 sysctl);
+- iStat Menus 的四档历史表(`hour_/day_/week_/month_*`)实测粒度:6s / 144s / 1008s / 4320s 一格(各 ~600 格),
+  存的是瞬时采样不是桶平均;画的时候空槽=缺口。之前我们用 1 分钟/10 分钟/1 小时**平均**桶,曲线看着像一条光滑的平均线,
+  7 天/30 天只有一百多个点——现在按它的栅格存/画;
 - 历史聚合的慢速列(温度/功率/风扇)在"还没有读数"时不能写 0 凑数:新进程刚启动的头几拍若还没读过 SMC,
   写进的 0 会把那一分钟的平均值拉到 0~20°C(图上就是凹到 0 的尖谷)。按列计数、未知列不计入平均,
   整分钟都未知则沿用上一桶数值;采样器第一拍必读 SMC,且某拍 SMC 全部失败时保留上次读数不覆盖;
@@ -211,7 +216,7 @@ src/
 ├── status_item.rs     # 多 NSStatusItem(handler 绘制的模板图 / 文本图标)+ 左右键转发 + 面板锚点计算
 ├── spark.rs           # 纯 Rust RGBA 光栅化(柱状图/填充条)
 ├── panel.rs           # 六个 GPUI 面板(CPU/内存/磁盘/网络/传感器/电池)+ 自绘图表 + 大图历史窗口
-├── history.rs         # 实时序列 + SQLite 持久化(1 分钟 / 10 分钟 / 1 小时三档聚合)
+├── history.rs         # 实时序列 + SQLite 持久化(iStat 式四档时间栅格:6s/144s/1008s/4320s,每格一条采样)
 ├── settings.rs        # 设置模型、config 表读写、SMAppService 登录项
 ├── settings_ui.rs     # 设置窗口
 └── sensors/
