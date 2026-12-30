@@ -16,12 +16,28 @@ iStat Menus 风格的 macOS 菜单栏系统监控,Rust + [gpui-kit](https://gith
 ## 运行
 
 ```bash
-cargo run --release                 # 直接跑二进制
-scripts/build_app.sh                # 打包成 target/MacMonitoring.app(ad-hoc 签名,LSUIElement)
+cargo run --release                 # 直接跑裸二进制(调试用;系统对它只显示通用图标)
+scripts/build_app.sh                # 打包成 target/MacMonitoring.app(ad-hoc 签名,LSUIElement,带图标)
 scripts/build_app.sh --install      # …并复制到 /Applications
 ```
 
-开机自启通过 `SMAppService` 注册登录项(macOS 13+);裸二进制与 .app 均可,推荐用 .app。
+日常使用请跑 `.app`(`open -a MacMonitoring`):应用图标、登录项、活动监视器里的图标都只认 bundle,
+裸可执行文件在系统眼里永远是一个通用 exec 图标。开机自启通过 `SMAppService` 注册登录项(macOS 13+),
+注册的就是 .app 本身。
+
+## 图标
+
+`assets/AppIcon.png` 是 1024×1024 的图标母版:按 macOS 规范由一块 824×824 的圆角方块(连续曲率圆角,
+与系统图标同一形状)+ 四周留白 + 底部投影组成。`scripts/make_icon.sh` 把它缩成 16…1024 共十个尺寸,
+用 `iconutil` 合成 `AppIcon.icns`;`build_app.sh` 每次打包都会自动调用,写进 `.app` 的 `Resources/`
+并在 `Info.plist` 登记 `CFBundleIconFile`。
+
+换图只需替换母版:主图要正方形满幅(不要自带圆角/留白/文字),重新合成一次即可:
+
+```bash
+swift scripts/icon/mask.swift /tmp/mask.png 4      # 连续圆角蒙版(SwiftUI .continuous)
+python3 scripts/icon/compose.py 主图.png /tmp/mask.png assets/AppIcon.png /tmp   # 合成母版,预览图落在 /tmp
+```
 
 ## 面板
 
@@ -208,6 +224,11 @@ MACMON_PROC_TEST=1 cargo run       # 两次采样(间隔 2 秒)打印 CPU 最高
 ## 代码结构
 
 ```
+assets/AppIcon.png     # 应用图标母版(1024:824 圆角方块 + 投影),make_icon.sh 据此生成 icns
+scripts/
+├── build_app.sh       # 打包 .app(含图标);--install 装到 /Applications
+├── make_icon.sh       # 母版 → AppIcon.icns(sips + iconutil)
+└── icon/              # 重新合成母版的工具(mask.swift 连续圆角蒙版 / compose.py 合成)
 src/
 ├── main.rs            # 仅进程引导:无界面自检 → gpui application().run(AppState::start)
 ├── app.rs             # 应用模型 AppState:信息所有状态(历史/状态栏项/面板/大图/设置窗口)+ 全部操作
