@@ -97,6 +97,8 @@ scripts/build_app.sh --install      # …并复制到 /Applications
 
 其它踩过的坑:
 
+- 每分钟聚合求平均时不能写死"每分钟 30 个样本":采样 tick 有耗时、应用会重启,实际样本数是 28、29 或 2,
+  固定除以 30 会把所有列按 n/30 低估(电池恒为 100% 时最显眼:被记成 6.67%、93.33%…)。要累加样本数再除;
 - `if let Some(x) = cell.borrow_mut().take() { … *cell.borrow_mut() = … }` 会 **双重借用 panic**:
   `if let` 条件里的 `RefMut` 临时值活到整个块结束;先把 `take()` 的结果绑定到变量再匹配;
 - 状态栏 `NSStatusItem` 按钮的 `sendActionOn:` 里直接 `popUpMenuPositioningItem:` 会在 gpui
@@ -147,7 +149,8 @@ MACMON_OPEN=net cargo run          # 启动 2 秒后自动打开指定面板(cpu
 MACMON_FORCE_MOUSE=1 cargo run     # 面板定位强制使用鼠标位置(调试 Bartender 场景)
 MACMON_MENU=1 cargo run            # 启动 2 秒后自动弹出网络图标的右键菜单(MACMON_MENU_CANCEL=秒数 自动收起)
 MACMON_LOGIN_TEST=1 cargo run      # 注册→查询→注销 开机自启,打印结果后退出
-MACMON_HOVER_TEST=1 MACMON_OPEN=net cargo run   # 大图窗口开/关/重开 8 步自检,打印 VERDICT 后退出
+MACMON_HOVER_TEST=1 MACMON_OPEN=net cargo run   # 大图窗口开/关/重开 9 步自检,打印 VERDICT 后退出
+MACMON_BATTERY_TEST=150 cargo run  # 连续读 150 次电池(单独读 + 完整采样),统计空读数后退出
 ```
 
 ## 已知限制

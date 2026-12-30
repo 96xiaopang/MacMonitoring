@@ -82,6 +82,29 @@ fn main() {
         dump_smc();
         return;
     }
+    // Self-check of the battery reader (and the full sampler): N reads in a
+    // row, counting the ones that come back empty.
+    if let Ok(n) = std::env::var("MACMON_BATTERY_TEST") {
+        let n: usize = n.parse().unwrap_or(200);
+        let mut bad = 0usize;
+        let mut full_bad = 0usize;
+        let reader = sensors::battery::BatteryReader::new();
+        let mut sampler = sensors::Sampler::new();
+        for _ in 0..n {
+            let b = reader.sample();
+            if !b.present || b.percent <= 0.0 {
+                bad += 1;
+            }
+            let s = sampler.sample(std::collections::HashMap::new());
+            if !s.battery.present || s.battery.percent <= 0.0 {
+                full_bad += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        eprintln!("BATTERY-TEST {n} reads: reader-only bad={bad}, full sampler bad={full_bad}");
+        return;
+    }
+
     // Self-check of the login-item plumbing (register → status → unregister).
     if std::env::var("MACMON_LOGIN_TEST").is_ok() {
         eprintln!("register: {:?}", settings::set_launch_at_login(true));

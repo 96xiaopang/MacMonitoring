@@ -147,9 +147,11 @@ pub struct History {
     pub min10: VecDeque<MetricRow>,
     /// 1-hour buckets, ~31 days.
     pub hour1: VecDeque<MetricRow>,
-    /// Current 1-minute accumulator: sum / max per column.
+    /// Current 1-minute accumulator: sum / max per column, and the number
+    /// of samples in it (a minute holds however many ticks fit — not 30).
     agg_sum: [f64; COLS],
     agg_max: [f32; COLS],
+    agg_n: u32,
     cur_minute: i64,
     cur10: Vec<MetricRow>,
     cur60: Vec<MetricRow>,
@@ -372,22 +374,26 @@ impl History {
         if self.cur_minute == 0 {
             self.cur_minute = minute;
         }
-        for i in 0..COLS {
-            self.agg_sum[i] += v[i] as f64;
-            self.agg_max[i] = self.agg_max[i].max(v[i]);
-        }
+        // Close the minute before its first sample of the next one lands.
         if minute != self.cur_minute {
             let t = self.cur_minute * 60;
             let mut c = [0f32; COLS];
+            let n = self.agg_n.max(1) as f64;
             for i in 0..COLS {
-                c[i] = (self.agg_sum[i] / 30.0) as f32; // ~30 samples/min
+                c[i] = (self.agg_sum[i] / n) as f32;
             }
             let row = MetricRow::from_cols(t, &c);
             self.agg_sum = [0.0; COLS];
             self.agg_max = [0.0; COLS];
+            self.agg_n = 0;
             self.cur_minute = minute;
             self.push_bucket(row);
         }
+        for i in 0..COLS {
+            self.agg_sum[i] += v[i] as f64;
+            self.agg_max[i] = self.agg_max[i].max(v[i]);
+        }
+        self.agg_n += 1;
     }
 }
 

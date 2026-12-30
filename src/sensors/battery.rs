@@ -33,12 +33,20 @@ impl BatteryReader {
         Self
     }
 
+    /// Debug (MACMON_BATTERY_TEST): which step of a failed read gave up.
+    fn fail(step: &'static str) {
+        if std::env::var_os("MACMON_BATTERY_TEST").is_some() {
+            eprintln!("battery: read failed at {step}");
+        }
+    }
+
     pub fn sample(&self) -> BatteryInfo {
         let mut info = BatteryInfo::default();
         unsafe {
             let name = std::ffi::CString::new("AppleSmartBattery").unwrap();
             let matching = iokit::IOServiceMatching(name.as_ptr());
             if matching.is_null() {
+                Self::fail("IOServiceMatching");
                 return info;
             }
             let service = IoObject::take(iokit::IOServiceGetMatchingService(
@@ -46,9 +54,11 @@ impl BatteryReader {
                 matching,
             ));
             let Some(service) = service else {
+                Self::fail("IOServiceGetMatchingService");
                 return info;
             };
             let Some(props) = create_properties(service.raw()) else {
+                Self::fail("IORegistryEntryCreateCFProperties");
                 return info;
             };
             let d = props.as_dict();
