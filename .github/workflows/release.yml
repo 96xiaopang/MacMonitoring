@@ -1,0 +1,93 @@
+# Release: build the arm64 and Intel (x86_64) apps on GitHub Actions and
+# attach the zips to the GitHub Release directly.
+#
+# No upload-artifact / download-artifact / cache anywhere — those are what
+# counts against Actions storage. Release assets uploaded with
+# `gh release upload` are not Actions artifacts, so storage stays untouched.
+#
+# Trigger: push a tag `v<version>` that matches Cargo.toml (prepare fails
+# otherwise). workflow_dispatch (from master) only refreshes a draft release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: meta
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            [[ "$TAG" == "v$VERSION" ]] || { echo "tag $TAG does not match Cargo.toml version $VERSION" >&2; exit 1; }
+          else
+            TAG="v$VERSION"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Create the draft release
+        run: |
+          scripts/release_notes.sh "${TAG#v}" > notes.md
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --draft --title "MacMonitoring ${TAG#v}" \
+                 --notes-file notes.md --target "$GITHUB_SHA"
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            runner: macos-15        # Apple Silicon
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            runner: macos-15-intel  # Intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: scripts/package_app.sh target/${{ matrix.target }}/release/MacMonitoring ${{ matrix.arch }} dist
+      - name: Attach to the release
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" dist/*.zip dist/*.sha256 --clobber
+
+  publish:
+    needs: [prepare, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Append checksums to the notes and publish
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          rm -rf dl && mkdir dl && gh release download "$TAG" -p '*.sha256' -D dl
+          {
+            gh release view "$TAG" --json body --jq .body
+            echo; echo "## 校验 (SHA-256)"; echo
+            echo '```'; cat dl/*.sha256; echo '```'
+          } > notes.md
+          gh release edit "$TAG" --notes-file notes.md --draft=false --latest
